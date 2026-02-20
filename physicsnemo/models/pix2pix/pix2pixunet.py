@@ -53,13 +53,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 """
 
 import functools
+import warnings
 from dataclasses import dataclass
-from typing import List
+from typing import Any, Dict, List, Optional
 
 import torch
-
-torch.manual_seed(0)  # avoid run-to-run variation
 import torch.nn as nn
+from jaxtyping import Float
 from torch.nn import init
 
 import physicsnemo  # noqa: F401 for docs
@@ -69,17 +69,43 @@ from physicsnemo.core.module import Module
 Tensor = torch.Tensor
 
 
-def init_weights(net, init_type="normal", init_gain=0.02):
-    """Initialize network weights.
+def init_weights(
+    net: nn.Module, init_type: str = "normal", init_gain: float = 0.02
+) -> None:
+    r"""Initialize network weights.
 
-    Parameters:
-        net (network)   -- network to be initialized
-        init_type (str) -- the name of an initialization method: normal | xavier | kaiming | orthogonal
-        init_gain (float)    -- scaling factor for normal, xavier and orthogonal.
+    .. deprecated::
+        ``init_weights``, as part of pix2pix, is deprecated and will be removed in a future release.
+        Use PyTorch's built-in initialization functions from :mod:`torch.nn.init`
+        directly instead.
 
-    We use 'normal' in the original pix2pix and CycleGAN paper. But xavier and kaiming might
-    work better for some applications. Feel free to try yourself.
+    Parameters
+    ----------
+    net : nn.Module
+        Network to be initialized.
+    init_type : str, optional, default="normal"
+        The name of an initialization method: ``'normal'``, ``'xavier'``,
+        ``'kaiming'``, or ``'orthogonal'``.
+    init_gain : float, optional, default=0.02
+        Scaling factor for normal, xavier and orthogonal initialization.
+
+    Returns
+    -------
+    None
+        Modifies the network weights in-place.
+
+    Note
+    ----
+    We use ``'normal'`` in the original pix2pix and CycleGAN paper. But xavier
+    and kaiming might work better for some applications.
     """
+    warnings.warn(
+        "init_weights is deprecated and will be removed in a future release. "
+        "Use PyTorch's built-in initialization functions from torch.nn.init "
+        "directly instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
 
     def init_func(m):  # define the initialization function
         classname = m.__class__.__name__
@@ -113,7 +139,6 @@ def init_weights(net, init_type="normal", init_gain=0.02):
 @dataclass
 class MetaData(ModelMetaData):
     # Optimization
-    jit: bool = True
     cuda_graphs: bool = True
     amp_cpu: bool = False  # Reflect padding not supported in bfloat16
     amp_gpu: bool = True
@@ -126,35 +151,71 @@ class MetaData(ModelMetaData):
 
 
 class Pix2PixUnet(Module):
-    """Convolutional encoder-decoder based on pix2pix generator models using Unet.
+    r"""Convolutional encoder-decoder based on pix2pix generator models using UNet.
+
+    .. deprecated::
+        ``Pix2PixUnet`` is deprecated and will be removed in a future release.
+        Consider using a custom UNet architecture built with building blocks
+        from :mod:`physicsnemo.nn`.
 
     Note
     ----
-    The pix2pix with Unet architecture only supports 2D field.
+    The pix2pix with UNet architecture only supports 2D fields.
 
     Parameters
     ----------
     in_channels : int
-        Number of input channels
-    out_channels: Union[int, Any], optional
-        Number of output channels
+        Number of input channels.
+    out_channels : int
+        Number of output channels.
     n_downsampling : int
-        Number of downsampling in UNet
-    filter_size : int, optional
-        Number of filters in last convolution layer, by default 64
-    norm_layer : optional
-        Normalization layer, by default nn.BatchNorm2d
-    use_dropout : bool, optional
-        Use dropout layers, by default False
+        Number of downsampling layers in UNet.
+    filter_size : int, optional, default=64
+        Number of filters in the first convolution layer.
+    norm_layer : type, optional, default=nn.BatchNorm2d
+        Normalization layer class.
+    use_dropout : bool, optional, default=False
+        Whether to use dropout layers.
+    gpu_ids : List[int], optional, default=[]
+        List of GPU IDs for DataParallel.
+
+        .. deprecated::
+            The ``gpu_ids`` parameter is deprecated and will be removed in a future
+            release. Use standard PyTorch device placement instead by calling
+            ``model.to(device)`` after instantiation.
+
+    Forward
+    -------
+    input : torch.Tensor
+        Input tensor of shape :math:`(N, C_{in}, H, W)`.
+
+    Outputs
+    -------
+    torch.Tensor
+        Output tensor of shape :math:`(N, C_{out}, H, W)`.
+
+    Examples
+    --------
+    >>> import torch
+    >>> import physicsnemo
+    >>> model = physicsnemo.models.pix2pix.Pix2PixUnet(
+    ...     in_channels=3,
+    ...     out_channels=3,
+    ...     n_downsampling=8,
+    ...     filter_size=64)
+    >>> input = torch.randn(1, 3, 256, 256)  # (N, C, H, W)
+    >>> output = model(input)
+    >>> output.size()
+    torch.Size([1, 3, 256, 256])
 
     Note
     ----
-    Reference:  Isola, Phillip, et al. “Image-To-Image translation with conditional
-    adversarial networks” Conference on Computer Vision and Pattern Recognition, 2017.
+    Reference: Isola, Phillip, et al. "Image-To-Image translation with conditional
+    adversarial networks" Conference on Computer Vision and Pattern Recognition, 2017.
     https://arxiv.org/abs/1611.07004
 
-    Reference: Wang, Ting-Chun, et al. “High-Resolution image synthesis and semantic
-    manipulation with conditional GANs” Conference on Computer Vision and Pattern
+    Reference: Wang, Ting-Chun, et al. "High-Resolution image synthesis and semantic
+    manipulation with conditional GANs" Conference on Computer Vision and Pattern
     Recognition, 2018. https://arxiv.org/abs/1711.11585
 
     Note
@@ -170,13 +231,40 @@ class Pix2PixUnet(Module):
         filter_size: int = 64,
         norm_layer=nn.BatchNorm2d,
         use_dropout: bool = False,
-        gpu_ids: List = [],
+        gpu_ids: Optional[List[int]] = None,
     ):
+        warnings.warn(
+            "Pix2PixUnet is deprecated and will be removed in a future release. "
+            "Consider using a custom UNet architecture built with building blocks "
+            "from physicsnemo.nn.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if not (filter_size > 0 and n_downsampling >= 0):
             raise ValueError("Invalid arch params")
         super().__init__(meta=MetaData())
 
-        # device
+        # Handle deprecated gpu_ids parameter
+        if gpu_ids is None:
+            gpu_ids = []
+        if gpu_ids:
+            warnings.warn(
+                "The 'gpu_ids' parameter is deprecated and will be removed in a "
+                "future release. Use standard PyTorch device placement instead by "
+                "calling 'model.to(device)' after instantiation.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+
+        # Store constructor parameters as attributes for introspection
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.n_downsampling = n_downsampling
+        self.filter_size = filter_size
+        self.norm_layer = norm_layer
+        self.use_dropout = use_dropout
+
+        # device (deprecated functionality, kept for backward compatibility)
         self.gpu_ids = gpu_ids
         self.model_device = (
             torch.device("cuda:{}".format(self.gpu_ids[0]))
@@ -200,7 +288,34 @@ class Pix2PixUnet(Module):
 
         self.netG = net
 
-    def __patch_instance_norm_state_dict(self, state_dict, module, keys, i=0) -> None:
+    def __patch_instance_norm_state_dict(
+        self,
+        state_dict: Dict[str, Any],
+        module: nn.Module,
+        keys: List[str],
+        i: int = 0,
+    ) -> None:
+        r"""Patch InstanceNorm state dict for compatibility with older checkpoints.
+
+        Removes ``running_mean``, ``running_var``, and ``num_batches_tracked`` keys
+        from InstanceNorm layers if the module doesn't track running stats.
+
+        Parameters
+        ----------
+        state_dict : Dict[str, Any]
+            The state dictionary to patch (modified in-place).
+        module : nn.Module
+            The current module being checked.
+        keys : List[str]
+            List of keys representing the path to the current parameter.
+        i : int, optional, default=0
+            Current index in the keys list.
+
+        Returns
+        -------
+        None
+            Modifies ``state_dict`` in-place.
+        """
         key = keys[i]
         if i + 1 == len(keys):  # at the end, pointing to a parameter/buffer
             if module.__class__.__name__.startswith("InstanceNorm") and (
@@ -218,6 +333,27 @@ class Pix2PixUnet(Module):
             )
 
     def load_networks(self, model_path: str) -> None:
+        r"""Load network weights from a checkpoint file.
+
+        This method handles loading weights from pix2pix-style checkpoint files,
+        including compatibility patches for older InstanceNorm checkpoints.
+
+        Parameters
+        ----------
+        model_path : str
+            Path to the checkpoint file containing model weights.
+
+        Returns
+        -------
+        None
+            Loads weights into ``self.netG`` in-place.
+
+        Note
+        ----
+        This method is provided for compatibility with pix2pix-style checkpoints.
+        For PhysicsNeMo checkpoints, use :meth:`physicsnemo.Module.from_checkpoint`
+        instead.
+        """
         net = self.netG
         if isinstance(net, torch.nn.DataParallel):
             net = net.module
@@ -232,31 +368,82 @@ class Pix2PixUnet(Module):
             self.__patch_instance_norm_state_dict(state_dict, net, key.split("."))
         net.load_state_dict(state_dict)
 
-    def test(self, input: Tensor) -> Tensor:
+    def test(
+        self, input: Float[Tensor, "batch in_channels height width"]
+    ) -> Float[Tensor, "batch out_channels height width"]:
+        r"""Run inference without gradient computation.
+
+        Parameters
+        ----------
+        input : torch.Tensor
+            Input tensor of shape :math:`(N, C_{in}, H, W)`.
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape :math:`(N, C_{out}, H, W)`.
+        """
         with torch.no_grad():
             return self.forward(input)
 
-    def forward(self, input: Tensor) -> Tensor:
+    def forward(
+        self, input: Float[Tensor, "batch in_channels height width"]
+    ) -> Float[Tensor, "batch out_channels height width"]:
+        r"""Forward pass through the UNet generator.
+
+        Parameters
+        ----------
+        input : torch.Tensor
+            Input tensor of shape :math:`(N, C_{in}, H, W)`.
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape :math:`(N, C_{out}, H, W)`.
+        """
+        # Input validation
+        if not torch.compiler.is_compiling():
+            if input.ndim != 4:
+                raise ValueError(
+                    f"Expected 4D input tensor (N, C, H, W), "
+                    f"got {input.ndim}D tensor with shape {tuple(input.shape)}"
+                )
+
         return self.netG(input)
 
 
-class UnetGenerator(nn.Module):
-    """Create a Unet-based generator.
+class UnetGenerator(Module):
+    r"""Create a UNet-based generator.
+
+    .. deprecated::
+        ``UnetGenerator`` is deprecated and will be removed in a future release.
+        Consider using a custom UNet architecture built with building blocks
+        from :mod:`physicsnemo.nn`.
 
     Parameters
     ----------
     in_channels : int
-        Number of input channels
-    out_channels: Union[int, Any], optional
-        Number of output channels
+        Number of input channels.
+    out_channels : int
+        Number of output channels.
     n_downsampling : int
-        Number of downsampling in Unet
-    filter_size : int, optional
-        Number of filters in last convolution layer, by default 64
-    norm_layer : optional
-        Normalization layer, by default nn.BatchNorm2d
-    use_dropout : bool, optional
-        Use dropout layers, by default False
+        Number of downsampling layers in UNet.
+    filter_size : int, optional, default=64
+        Number of filters in the first convolution layer.
+    norm_layer : type, optional, default=nn.BatchNorm2d
+        Normalization layer class.
+    use_dropout : bool, optional, default=False
+        Whether to use dropout layers.
+
+    Forward
+    -------
+    input : torch.Tensor
+        Input tensor of shape :math:`(N, C_{in}, H, W)`.
+
+    Outputs
+    -------
+    torch.Tensor
+        Output tensor of shape :math:`(N, C_{out}, H, W)`.
     """
 
     def __init__(
@@ -268,7 +455,14 @@ class UnetGenerator(nn.Module):
         norm_layer=nn.BatchNorm2d,
         use_dropout: bool = False,
     ):
-        super(UnetGenerator, self).__init__()
+        warnings.warn(
+            "UnetGenerator is deprecated and will be removed in a future release. "
+            "Consider using a custom UNet architecture built with building blocks "
+            "from physicsnemo.nn.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        super().__init__(meta=None)
 
         # construct unet structure
         unet_block = UnetSkipConnectionBlock(
@@ -323,12 +517,31 @@ class UnetGenerator(nn.Module):
             norm_layer=norm_layer,
         )  # add the outermost layer
 
-    def forward(self, input):
+    def forward(
+        self, input: Float[Tensor, "batch in_channels height width"]
+    ) -> Float[Tensor, "batch out_channels height width"]:
+        r"""Forward pass through the UNet generator.
+
+        Parameters
+        ----------
+        input : torch.Tensor
+            Input tensor of shape :math:`(N, C_{in}, H, W)`.
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor of shape :math:`(N, C_{out}, H, W)`.
+        """
         return self.model(input)
 
 
-class UnetSkipConnectionBlock(nn.Module):
-    """A Unet submodule with skip connections block
+class UnetSkipConnectionBlock(Module):
+    r"""A UNet submodule with skip connections.
+
+    .. deprecated::
+        ``UnetSkipConnectionBlock`` is deprecated and will be removed in a future
+        release. Consider using building blocks from :mod:`physicsnemo.nn` to
+        construct custom UNet architectures.
 
     Parameters
     ----------
@@ -336,18 +549,29 @@ class UnetSkipConnectionBlock(nn.Module):
         Number of filters in the outer conv layer.
     inner_nc : int
         Number of filters in the inner conv layer.
-    input_nc: int, optional
-        Number of channels in input images/features, by default None, meaning same as outer_nc
-    submodule : UnetSkipConnectionBlock, optional
-        Previously defined submodules, by default None
-    outermost : bool, optional
-        if this module is the outermost module, by default False
-    innermost : bool, optional
-        if this module is the innermost module, by default False
-    norm_layer: optional
-        normalization layer, by default nn.BatchNorm2d
-    use_dropout : bool, optional
-        if use dropout layers, by default False
+    input_nc : int, optional, default=None
+        Number of channels in input images/features. If ``None``, uses ``outer_nc``.
+    submodule : nn.Module, optional, default=None
+        Previously defined submodule to nest inside this block.
+    outermost : bool, optional, default=False
+        If ``True``, this module is the outermost layer.
+    innermost : bool, optional, default=False
+        If ``True``, this module is the innermost layer.
+    norm_layer : type, optional, default=nn.BatchNorm2d
+        Normalization layer class.
+    use_dropout : bool, optional, default=False
+        Whether to use dropout layers.
+
+    Forward
+    -------
+    x : torch.Tensor
+        Input tensor of shape :math:`(N, C_{in}, H, W)`.
+
+    Outputs
+    -------
+    torch.Tensor
+        Output tensor. For outermost block: :math:`(N, C_{out}, H', W')`.
+        For inner blocks: :math:`(N, C_{in} + C_{inner}, H, W)` due to skip connection.
     """
 
     def __init__(
@@ -361,7 +585,14 @@ class UnetSkipConnectionBlock(nn.Module):
         norm_layer=nn.BatchNorm2d,
         use_dropout: bool = False,
     ):
-        super().__init__()
+        warnings.warn(
+            "UnetSkipConnectionBlock is deprecated and will be removed in a future "
+            "release. Consider using building blocks from physicsnemo.nn to "
+            "construct custom UNet architectures.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        super().__init__(meta=None)
         self.outermost = outermost
         if isinstance(norm_layer, functools.partial):
             use_bias = norm_layer.func == nn.InstanceNorm2d
@@ -410,8 +641,24 @@ class UnetSkipConnectionBlock(nn.Module):
 
         self.model = nn.Sequential(*model)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(
+        self, x: Float[Tensor, "batch channels height width"]
+    ) -> Float[Tensor, "batch out_channels height width"]:
+        r"""Forward pass with skip connection.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape :math:`(N, C_{in}, H, W)`.
+
+        Returns
+        -------
+        torch.Tensor
+            Output tensor with skip connection concatenated for inner blocks.
+        """
         if self.outermost:
+            # Outermost block: no skip connection
             return self.model(x)
-        else:  # add skip connections
-            return torch.cat([x, self.model(x)], 1)
+        else:
+            # Inner blocks: concatenate input with output for skip connection
+            return torch.cat([x, self.model(x)], 1)  # (N, C_in + C_out, H, W)
