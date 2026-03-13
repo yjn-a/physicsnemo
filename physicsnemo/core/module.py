@@ -265,8 +265,9 @@ class Module(torch.nn.Module):
                 ".." in member.name
                 or os.path.isabs(member.name)
                 or not os.path.realpath(os.path.join(local_path, member.name)).startswith(
-                    resolved_local_path
+                    resolved_local_path + os.sep
                 )
+                and os.path.realpath(os.path.join(local_path, member.name)) != resolved_local_path
             ):
                 logging.getLogger("core.module").warning(
                     f"Skipping potentially malicious file: {member.name}"
