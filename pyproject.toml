@@ -321,6 +321,18 @@ uq-extras = [
     "gpytorch>=1.11",
 ]
 
+# Newton integration, MuJoCo solver runtime, and bundled-example dependencies.
+# Newton itself remains optional; importing
+# physicsnemo.experimental.integrations.newton does not import Newton at runtime.
+newton = [
+    "newton[sim]>=1.2.0",
+    "usd-core>=25.5,<26.5 ; platform_machine != 'aarch64' and python_version < '3.14'",
+    "usd-exchange>=2.2.0 ; platform_machine == 'aarch64' and python_version < '3.13'",
+    "imgui-bundle>=1.92.0",
+    "matplotlib>=3.10.8",
+    "pyglet>=2.1.6,<3",
+]
+
 # Use case specific dependency groups.
 gnns = [
     "torch_geometric",
@@ -409,6 +421,10 @@ GraphCastNet = "physicsnemo.models.graphcast:GraphCastNet"
 # MeshGraphNets
 MeshGraphNet = "physicsnemo.models.meshgraphnet:MeshGraphNet"
 BiStrideMeshGraphNet = "physicsnemo.models.meshgraphnet:BiStrideMeshGraphNet"
+
+# NeRD (Neural Robot Dynamics)
+NeRDTransformer = "physicsnemo.experimental.models.nerd:NeRDTransformer"
+NeRDEntityTransformer = "physicsnemo.experimental.models.nerd:NeRDEntityTransformer"
 MeshGraphKAN = "physicsnemo.models.meshgraphnet:MeshGraphKAN"
 HybridMeshGraphNet = "physicsnemo.models.meshgraphnet:HybridMeshGraphNet"
 

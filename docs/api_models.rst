@@ -17,5 +17,6 @@ PhysicsNeMo Models
    api/models/operators.rst
    api/models/diffusion_unets.rst
    api/models/dit.rst
+   api/models/experimental_nerd.rst
    api/models/transolver.rst
    api/models/weather.rst

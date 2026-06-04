@@ -1,0 +1,655 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for the representation-generic Newton NeRD workflow."""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from physicsnemo.experimental.integrations.newton import (
+    NeRDProblem,
+    NeRDTrainingConfig,
+    TrainedNeRDModel,
+    load_example_scene,
+)
+from physicsnemo.experimental.integrations.newton.nerd import (
+    JointLayout,
+    NeRDBodyStateCodec,
+    NeRDCompositeStateCodec,
+    NeRDDataset,
+    NeRDJointStateCodec,
+    NeRDModelSpec,
+    NeRDNormalizers,
+    NeRDParticleStateCodec,
+    NeRDStateCodec,
+    _anchor_base,
+    _base_frame_transform,
+    _body_state_to_delta,
+    _body_state_tokens,
+    _delta_to_body_state,
+    _delta_to_next_state,
+    _model_from_descriptor,
+    _next_state_to_delta,
+    _resolve_nerd_model,
+    _world_frame_transform,
+    _wrap_to_pi,
+    collect_nerd_trajectories,
+    evaluate_nerd,
+    nerd_state_codec,
+    train_nerd,
+)
+from physicsnemo.experimental.integrations.newton.nerd import (
+    _joint_layout as _infer_joint_layout,
+)
+from physicsnemo.experimental.models.nerd import NeRDEntityTransformer
+from physicsnemo.models.mlp import FullyConnected
+
+
+class _State:
+    def __init__(self) -> None:
+        self.particle_q = torch.zeros(4, 3)
+        self.particle_qd = torch.zeros(4, 3)
+        self.body_q = torch.zeros(4, 7)
+        self.body_q[:, 6] = 1.0
+        self.body_qd = torch.zeros(4, 6)
+
+
+def _model() -> SimpleNamespace:
+    return SimpleNamespace(
+        world_count=2,
+        particle_count=4,
+        particle_world=torch.tensor([0, 0, 1, 1]),
+        body_count=4,
+        body_world=torch.tensor([0, 0, 1, 1]),
+        articulation_count=0,
+        joint_count=0,
+    )
+
+
+def _fake_joint_layout() -> JointLayout:
+    return JointLayout(
+        world_count=1,
+        dof_q=2,
+        dof_qd=2,
+        continuous_q_mask=torch.tensor([False, True]),
+        base_translation_mask=torch.tensor([True, False]),
+        root_is_free=False,
+        up_axis_index=2,
+    )
+
+
+def test_joint_codec_wraps_angles_and_anchors_the_base() -> None:
+    layout = _fake_joint_layout()
+    current = torch.tensor([[2.0, torch.pi - 0.1, 0.0, 0.0]])
+    next_state = torch.tensor([[3.0, -torch.pi + 0.1, 1.0, 2.0]])
+    delta = _next_state_to_delta(current, next_state, layout)
+    assert torch.allclose(delta, torch.tensor([[1.0, 0.2, 1.0, 2.0]]), atol=1.0e-6)
+    recovered = _delta_to_next_state(current, delta, layout)
+    assert torch.allclose(recovered, next_state, atol=1.0e-6)
+    anchored, _ = _anchor_base(current[:, :2], current[:, 2:], layout)
+    assert anchored[0, 0] == 0.0
+    assert torch.allclose(_wrap_to_pi(torch.tensor([3.5])), torch.tensor([-2.7831853]))
+
+
+def test_joint_codec_groups_multiple_articulations_by_newton_world() -> None:
+    model = SimpleNamespace(
+        world_count=2,
+        articulation_count=5,
+        joint_count=5,
+        joint_world=torch.tensor([0, 0, 1, 1, -1]),
+        joint_type=torch.tensor([0, 1, 0, 1, 0]),
+        joint_q_start=torch.tensor([0, 1, 2, 3, 4, 5]),
+        joint_qd_start=torch.tensor([0, 1, 2, 3, 4, 5]),
+        joint_limit_lower=torch.tensor([-100.0, -10.0, -100.0, -10.0, -1.0]),
+        joint_limit_upper=torch.tensor([100.0, 10.0, 100.0, 10.0, 1.0]),
+        articulation_start=torch.tensor([0, 1, 2, 3, 4, 5]),
+        up_axis=2,
+    )
+    layout = _infer_joint_layout(model)
+    assert layout.world_count == 2
+    assert layout.dof_q == layout.dof_qd == 2
+    assert layout.q_indices.tolist() == [[0, 1], [2, 3]]
+    assert layout.continuous_q_mask.tolist() == [False, True]
+    assert layout.base_translation_mask.tolist() == [True, False]
+
+    codec = NeRDJointStateCodec(layout=layout, robot_centric=False)
+    state = SimpleNamespace(
+        joint_q=torch.tensor([10.0, 11.0, 20.0, 21.0, 99.0]),
+        joint_qd=torch.tensor([1.0, 2.0, 3.0, 4.0, 99.0]),
+    )
+    value = codec.read(state)
+    assert value.tolist() == [[10.0, 11.0, 1.0, 2.0], [20.0, 21.0, 3.0, 4.0]]
+    codec.write(state, torch.zeros_like(value))
+    assert state.joint_q.tolist() == [0.0, 0.0, 0.0, 0.0, 99.0]
+    assert state.joint_qd.tolist() == [0.0, 0.0, 0.0, 0.0, 99.0]
+
+
+def test_joint_codec_write_supports_leaf_state_tensors() -> None:
+    codec = NeRDJointStateCodec(layout=_fake_joint_layout(), robot_centric=False)
+    state = SimpleNamespace(
+        joint_q=torch.zeros(2, requires_grad=True),
+        joint_qd=torch.zeros(2, requires_grad=True),
+    )
+    codec.write(state, torch.ones(1, 4))
+    assert torch.equal(state.joint_q, torch.ones(2))
+    assert torch.equal(state.joint_qd, torch.ones(2))
+
+
+def test_free_body_frame_transform_round_trip_uses_newton_velocity_order() -> None:
+    position = torch.tensor([[1.0, 2.0, 3.0]])
+    quaternion = torch.tensor([[0.0, 0.0, 0.0, 1.0]])
+    linear = torch.tensor([[0.5, -0.2, 0.1]])
+    angular = torch.tensor([[0.1, 0.2, 0.3]])
+    frame_position = torch.tensor([[0.2, 0.3, 0.4]])
+    frame_quaternion = torch.tensor([[0.0, 0.0, 0.0, 1.0]])
+    local = _base_frame_transform(
+        position, quaternion, linear, angular, frame_position, frame_quaternion
+    )
+    recovered = _world_frame_transform(*local, frame_position, frame_quaternion)
+    for actual, expected in zip(recovered, (position, quaternion, linear, angular)):
+        assert torch.allclose(actual, expected, atol=1.0e-6)
+    assert torch.equal(
+        local[2], linear
+    )  # frame translation does not shift COM velocity
+
+
+def test_body_delta_round_trip_and_live_token_pack() -> None:
+    current = torch.randn(3, 4, 13)
+    next_state = torch.randn(3, 4, 13)
+    current[..., 3:7] = torch.nn.functional.normalize(current[..., 3:7], dim=-1)
+    next_state[..., 3:7] = torch.nn.functional.normalize(next_state[..., 3:7], dim=-1)
+    recovered = _delta_to_body_state(current, _body_state_to_delta(current, next_state))
+    assert torch.allclose(recovered[..., :3], next_state[..., :3], atol=1.0e-5)
+    assert torch.allclose(recovered[..., 7:], next_state[..., 7:], atol=1.0e-5)
+    state = SimpleNamespace(
+        body_q=torch.tensor([[1.0, 2.0, 3.0, 0.0, 0.0, 0.0, -2.0]]),
+        body_qd=torch.arange(6, dtype=torch.float32).reshape(1, 6),
+    )
+    tokens = _body_state_tokens(state)
+    assert torch.equal(tokens[0, 7:], state.body_qd[0])
+    assert torch.equal(tokens[0, 3:7], torch.tensor([0.0, 0.0, 0.0, 1.0]))
+
+
+def test_auto_codec_builds_composite_for_coupled_particle_body_state() -> None:
+    codec = nerd_state_codec(_model())
+    assert isinstance(codec, NeRDCompositeStateCodec)
+    assert codec.batch_size == 2
+    assert codec.state_shape == (2 * 6 + 2 * 13,)
+    state = _State()
+    value = codec.read(state)
+    value[:, 0] = 3.0
+    codec.write(state, value)
+    assert torch.equal(state.particle_q[[0, 2], 0], torch.tensor([3.0, 3.0]))
+
+
+def test_auto_codec_ignores_shared_body_in_replicated_particle_scene() -> None:
+    model = SimpleNamespace(
+        world_count=2,
+        particle_count=4,
+        particle_world=torch.tensor([0, 0, 1, 1]),
+        body_count=1,
+        body_world=torch.tensor([-1]),
+        articulation_count=0,
+        joint_count=0,
+    )
+    codec = nerd_state_codec(model)
+    assert isinstance(codec, NeRDParticleStateCodec)
+
+
+def test_body_codec_uses_rotation_vector_delta_and_writes_selected_entities() -> None:
+    state = _State()
+    codec = NeRDBodyStateCodec(_model())
+    current = codec.read(state)
+    next_state = current.clone()
+    next_state[..., 0] += 0.25
+    delta = codec.state_to_delta(current, next_state)
+    assert delta.shape == (2, 2, 12)
+    recovered = codec.delta_to_state(current, delta)
+    codec.write(state, recovered)
+    assert torch.allclose(state.body_q[:, 0], torch.full((4,), 0.25))
+
+
+def test_body_codec_accepts_unreplicated_newton_scene_world_ids() -> None:
+    model = SimpleNamespace(
+        world_count=1,
+        body_count=4,
+        body_world=torch.full((4,), -1),
+    )
+    codec = NeRDBodyStateCodec(model)
+    assert codec.indices.tolist() == [[0, 1, 2, 3]]
+
+
+def test_problem_runner_collects_any_existing_newton_run() -> None:
+    model = _model()
+    state = _State()
+    codec = NeRDParticleStateCodec(model)
+
+    def reset(rng: np.random.Generator) -> None:
+        state.particle_q.zero_()
+        state.particle_qd.zero_()
+        state.particle_qd[:, 0] = torch.as_tensor(
+            rng.uniform(0.5, 1.0, 4), dtype=torch.float32
+        )
+
+    def advance(inputs: torch.Tensor, frame: int) -> None:
+        del frame
+        per_particle = inputs.repeat_interleave(2, dim=0)
+        state.particle_qd[:, :1] += per_particle
+        state.particle_q += state.particle_qd
+
+    problem = NeRDProblem(
+        codec=codec,
+        get_state=lambda: state,
+        reset=reset,
+        advance=advance,
+        sample_inputs=lambda rng, batch, frame: np.full(
+            (batch, 1), 0.1 * (frame + 1), np.float32
+        ),
+    )
+    trajectories = collect_nerd_trajectories(
+        problem,
+        num_trajectories=3,
+        num_frames=4,
+        device="cpu",
+        log=lambda _message: None,
+    )
+    assert trajectories.states.shape == (3, 5, 2, 6)
+    assert trajectories.inputs.shape == (3, 4, 1)
+    assert torch.isfinite(trajectories.states).all()
+
+
+def test_problem_runner_preserves_entity_aligned_inputs() -> None:
+    model = _model()
+    state = _State()
+    codec = NeRDParticleStateCodec(model)
+
+    def reset(rng: np.random.Generator) -> None:
+        del rng
+        state.particle_q.zero_()
+        state.particle_qd.zero_()
+
+    def advance(inputs: torch.Tensor, frame: int) -> None:
+        del frame
+        state.particle_qd[:, 0] += inputs[..., 0].reshape(-1)
+        state.particle_q += state.particle_qd
+
+    problem = NeRDProblem(
+        codec=codec,
+        get_state=lambda: state,
+        reset=reset,
+        advance=advance,
+        sample_inputs=lambda rng, batch, frame: rng.uniform(
+            0.0, 0.1 * (frame + 1), (batch, 2, 3)
+        ),
+    )
+    trajectories = collect_nerd_trajectories(
+        problem,
+        num_trajectories=2,
+        num_frames=3,
+        device="cpu",
+        log=lambda _message: None,
+    )
+    assert trajectories.inputs.shape == (2, 3, 2, 3)
+    assert trajectories.external_input_shape == (2, 3)
+
+
+def test_generic_training_and_runtime_use_registry_model_name() -> None:
+    model = _model()
+    codec = NeRDParticleStateCodec(model)
+    states = torch.zeros(4, 6, 2, 6)
+    for frame in range(states.shape[1]):
+        states[:, frame, :, 0] = frame * 0.1
+    trajectories = NeRDDataset(
+        states=states,
+        codec=codec,
+        frame_dt=0.1,
+    )
+    assert trajectories.inputs.shape == (4, 5, 0)
+    trained = train_nerd(
+        trajectories,
+        NeRDTrainingConfig(
+            context_frames=2,
+            epochs=1,
+            steps_per_epoch=2,
+            batch_size=2,
+        ),
+        dynamics_model="FullyConnected",
+        model_kwargs={"layer_size": 8, "num_layers": 1},
+        device="cpu",
+        log=lambda _message: None,
+    )
+    assert isinstance(trained.model, FullyConnected)
+    runtime = trained.as_step_model(device="cpu")
+    assert callable(runtime)
+    state_in, state_out = _State(), _State()
+    runtime(state_in, state_out, None, None, 0.1)
+    assert torch.isfinite(state_out.particle_q).all()
+    with pytest.raises(ValueError, match="frame_dt"):
+        runtime(state_in, state_out, None, None, 0.2)
+    evaluation = evaluate_nerd(trained, trajectories, device="cpu")
+    assert evaluation.error_by_frame.shape == (5,)
+    assert evaluation.finite_trajectory_fraction == 1.0
+    next_state = trained.predict_next(states[:, :2], device="cpu")
+    assert next_state.shape == states[:, 0].shape
+
+    single_world = SimpleNamespace(
+        device="cpu",
+        world_count=1,
+        particle_count=2,
+        particle_world=torch.tensor([0, 0]),
+    )
+    deployed = trained.as_step_model(newton_model=single_world)
+    assert deployed.codec.batch_size == 1
+
+    class LookalikeCodec(NeRDStateCodec):
+        name = "lookalike"
+        batch_size = 1
+        state_shape = codec.state_shape
+        prediction_shape = codec.prediction_shape
+
+        def read(self, state):
+            return torch.zeros(1, *self.state_shape)
+
+        def write(self, state, value):
+            pass
+
+    with pytest.raises(ValueError, match="semantically incompatible"):
+        trained.as_step_model(device="cpu", state_codec=LookalikeCodec())
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "particle_nerd.pt"
+        trained.save(path)
+        loaded = type(trained).load(path)
+    assert type(loaded.model) is type(trained.model)
+    assert loaded.codec.compatibility_signature() == codec.compatibility_signature()
+    assert loaded.frame_dt == pytest.approx(0.1)
+
+
+def test_compiled_inference_preserves_rollout_and_checkpoint(monkeypatch) -> None:
+    codec = NeRDParticleStateCodec(_model())
+    model = FullyConnected(
+        in_features=6,
+        out_features=6,
+        layer_size=8,
+        num_layers=1,
+    )
+    normalizers = NeRDNormalizers(
+        input_mean=torch.zeros(2, 6),
+        input_std=torch.ones(2, 6),
+        target_mean=torch.zeros(2, 6),
+        target_std=torch.ones(2, 6),
+    )
+    trained = TrainedNeRDModel(
+        model=model,
+        normalizers=normalizers,
+        codec=codec,
+        config=NeRDTrainingConfig(context_frames=2),
+        external_input_shape=(0,),
+        active_delta_mask=torch.ones(2, 6),
+    )
+    compile_args = {}
+
+    def fake_compile(module, **kwargs):
+        compile_args.update(kwargs)
+        return module
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    runtime = trained.compile_for_inference(device="cpu")
+    initial = torch.zeros(2, 2, 6)
+    assert torch.equal(
+        runtime.rollout(initial, steps=2, device="cpu"),
+        trained.rollout(initial, steps=2, device="cpu"),
+    )
+    assert compile_args == {"mode": "reduce-overhead", "fullgraph": True}
+    assert runtime.metadata["inference_compile_mode"] == "reduce-overhead"
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "compiled_nerd.pt"
+        runtime.save(path)
+        loaded = TrainedNeRDModel.load(path)
+    assert isinstance(loaded.model, FullyConnected)
+    assert "inference_compile_mode" not in loaded.metadata
+
+
+def test_checkpoint_model_descriptor_rejects_arbitrary_imports() -> None:
+    with pytest.raises(ValueError, match="cannot be reconstructed safely"):
+        _model_from_descriptor(
+            {"module": "os", "qualname": "system", "args": {"command": "false"}}
+        )
+
+
+def test_conditioned_model_requires_inputs_at_rollout_and_deployment() -> None:
+    codec = NeRDParticleStateCodec(_model())
+    states = torch.zeros(2, 4, 2, 6)
+    states[:, 1:, :, 0] = torch.tensor([0.1, 0.2, 0.3]).view(1, 3, 1)
+    trajectories = NeRDDataset(
+        states=states,
+        inputs=torch.zeros(2, 3, 2),
+        codec=codec,
+    )
+    trained = train_nerd(
+        trajectories,
+        NeRDTrainingConfig(
+            context_frames=2,
+            epochs=1,
+            steps_per_epoch=1,
+            batch_size=2,
+        ),
+        dynamics_model="FullyConnected",
+        model_kwargs={"layer_size": 8, "num_layers": 1},
+        device="cpu",
+        log=lambda _message: None,
+    )
+    with pytest.raises(ValueError, match="inputs are required"):
+        trained.rollout(states[:, 0], steps=1, device="cpu")
+    with pytest.raises(ValueError, match="input_history is required"):
+        trained.predict_next(states[:, :2], device="cpu")
+    with pytest.raises(ValueError, match="input_from_step is required"):
+        trained.as_step_model(device="cpu")(_State(), _State(), None, None, 0.1)
+
+
+def test_entity_model_registry_dimensions_are_inferred() -> None:
+    spec = NeRDModelSpec(
+        input_dim=14,
+        prediction_dim=12,
+        context_frames=3,
+        input_shape=(5, 14),
+        prediction_shape=(5, 12),
+    )
+    model = _resolve_nerd_model(
+        "NeRDEntityTransformer",
+        spec,
+        device="cpu",
+        model_kwargs={
+            "hidden_size": 8,
+            "entity_depth": 1,
+            "temporal_depth": 1,
+            "num_heads": 2,
+            "head_hidden": 8,
+            "head_layers": 1,
+        },
+    )
+    assert isinstance(model, NeRDEntityTransformer)
+    assert model.num_entities == 5
+    assert model.feature_dim == 14
+
+
+def test_entity_aligned_inputs_train_with_entity_model() -> None:
+    codec = NeRDParticleStateCodec(_model())
+    states = torch.zeros(2, 4, 2, 6)
+    states[:, 1:, :, 0] = torch.tensor([0.1, 0.2, 0.3]).view(1, 3, 1)
+    inputs = torch.randn(2, 3, 2, 3)
+    trained = train_nerd(
+        NeRDDataset(states=states, inputs=inputs, codec=codec),
+        NeRDTrainingConfig(
+            context_frames=2,
+            epochs=1,
+            steps_per_epoch=1,
+            batch_size=2,
+        ),
+        dynamics_model="NeRDEntityTransformer",
+        model_kwargs={
+            "hidden_size": 8,
+            "entity_depth": 1,
+            "temporal_depth": 1,
+            "num_heads": 2,
+            "head_hidden": 8,
+            "head_layers": 1,
+        },
+        device="cpu",
+        log=lambda _message: None,
+    )
+    assert trained.external_input_shape == (2, 3)
+    assert trained.model.feature_dim == 9
+    prediction = trained.rollout(states[:, 0], inputs, device="cpu")
+    assert prediction.shape == states.shape
+
+
+def test_custom_codec_inputs_and_model_builder_define_a_new_problem() -> None:
+    class CustomCodec(NeRDStateCodec):
+        name = "custom"
+        batch_size = 2
+        state_shape = (3,)
+        prediction_shape = (2,)
+
+        def read(self, state):
+            return state.clone()
+
+        def write(self, state, value):
+            state.copy_(value)
+
+        def state_to_delta(self, current, next_state):
+            return next_state[..., :2] - current[..., :2]
+
+        def delta_to_state(self, current, delta):
+            next_state = current.clone()
+            next_state[..., :2] += delta
+            return next_state
+
+    codec = CustomCodec()
+    states = torch.zeros(4, 5, 3)
+    states[:, :, 0] = torch.arange(5)
+    states[:, :, 1] = 2.0 * torch.arange(5)
+    states[:, :, 2] = torch.arange(4).view(-1, 1)
+    inputs = torch.randn(4, 4, 2)
+    captured = {}
+
+    def model_builder(spec: NeRDModelSpec) -> torch.nn.Module:
+        captured["spec"] = spec
+        return FullyConnected(
+            in_features=spec.input_dim,
+            out_features=spec.prediction_dim,
+            layer_size=8,
+            num_layers=1,
+        )
+
+    trained = train_nerd(
+        NeRDDataset(states=states, inputs=inputs, codec=codec),
+        NeRDTrainingConfig(
+            context_frames=2,
+            epochs=1,
+            steps_per_epoch=1,
+            batch_size=2,
+        ),
+        dynamics_model=model_builder,
+        log=lambda _message: None,
+    )
+    assert captured["spec"].input_shape == (5,)
+    assert captured["spec"].prediction_shape == (2,)
+    prediction = trained.rollout(states[:, 0], inputs)
+    assert prediction.shape == states.shape
+    assert torch.equal(prediction[..., 2], states[:, :1, 2].expand(-1, 5))
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "custom_nerd.pt"
+        trained.save(path)
+        with pytest.raises(ValueError, match="custom NeRD codec"):
+            type(trained).load(path)
+        loaded = type(trained).load(path, codec=codec)
+    assert loaded.codec is codec
+
+
+def test_training_config_and_zero_active_targets_are_rejected() -> None:
+    with pytest.raises(ValueError, match="epochs"):
+        NeRDTrainingConfig(epochs=0)
+    codec = NeRDParticleStateCodec(_model())
+    with pytest.raises(ValueError, match="no active"):
+        train_nerd(
+            NeRDDataset(states=torch.zeros(2, 4, 2, 6), codec=codec),
+            NeRDTrainingConfig(
+                context_frames=2,
+                epochs=1,
+                steps_per_epoch=1,
+                batch_size=2,
+            ),
+            dynamics_model="FullyConnected",
+            model_kwargs={"layer_size": 8, "num_layers": 1},
+            device="cpu",
+            log=lambda _message: None,
+        )
+
+
+def test_dataset_validates_trajectory_contract() -> None:
+    codec = NeRDParticleStateCodec(_model())
+    with pytest.raises(ValueError, match="two frames"):
+        NeRDDataset(states=torch.zeros(2, 1, 2, 6), codec=codec)
+    with pytest.raises(ValueError, match="one frame for every state transition"):
+        NeRDDataset(
+            states=torch.zeros(2, 3, 2, 6),
+            inputs=torch.zeros(2, 1, 0),
+            codec=codec,
+        )
+
+
+def test_joint_step_model_requires_a_live_deployment_model() -> None:
+    codec = NeRDJointStateCodec(layout=_fake_joint_layout(), robot_centric=False)
+    trained = TrainedNeRDModel(
+        model=torch.nn.Linear(4, 4),
+        normalizers=NeRDNormalizers(
+            input_mean=torch.zeros(1, 1, 4),
+            input_std=torch.ones(1, 1, 4),
+            target_mean=torch.zeros(1, 1, 4),
+            target_std=torch.ones(1, 1, 4),
+        ),
+        codec=codec,
+        config=NeRDTrainingConfig(context_frames=1),
+        external_input_shape=(0,),
+        active_delta_mask=torch.ones(4),
+        frame_dt=0.1,
+    )
+    with pytest.raises(ValueError, match="live state_codec"):
+        trained.as_step_model(device="cpu")
+
+
+def test_joint_codec_finalize_refreshes_body_state() -> None:
+    from newton.examples.robot.example_robot_cartpole import Example as CartpoleScene
+
+    scene = load_example_scene(CartpoleScene, device="cpu")
+    state = scene.model.state()
+    codec = NeRDJointStateCodec(scene.model, robot_centric=False)
+    before = torch.clone(torch.as_tensor(state.body_q.numpy()))
+    value = codec.read(state)
+    value[:, 0] += 0.25
+    codec.write(state, value)
+    codec.finalize_state(state)
+    after = torch.as_tensor(state.body_q.numpy())
+    assert not torch.allclose(before, after)

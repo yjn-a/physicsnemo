@@ -44,6 +44,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   geometry-latent kNN distance as a continuous score for downstream
   consumers (e.g. AL acquisition) without the boolean thresholding /
   warning emission of `OODGuard.check()`.
+- Adds experimental Newton physics-engine integration under
+  `physicsnemo.experimental.integrations.newton`. The optional integration
+  provides headless scene loading, a common reset/step/rollout lifecycle,
+  readable zero-copy Warp-to-Torch state views, batched-world access,
+  differentiable rollouts, gradient-matched surrogate training, batched
+  multi-start surrogate design, safeguarded Newton multi-start refinement,
+  simulator-as-oracle active learning, learned solver-step deployment,
+  checkpoint bundles, evaluation, and distributed helpers. Newton remains an
+  optional runtime through the new `newton` install extra, which includes the
+  MuJoCo solver runtime, and is imported only when needed.
+- Adds experimental Neural Robot Dynamics (NeRD) models under
+  `physicsnemo.experimental.models.nerd`. `NeRDTransformer` implements the
+  paper's causal relative-dynamics transformer, while `NeRDEntityTransformer`
+  adds within-frame entity attention for body, particle, and other structured
+  state. Both reuse PhysicsNeMo attention, model, and checkpoint infrastructure.
+- Adds one representation-generic Newton NeRD workflow through `NeRDProblem`,
+  state codecs, `fit_nerd`, and `train_nerd`. It supports joint, body, particle,
+  composite, and custom fixed-topology state; global or entity-aligned
+  application inputs; pluggable PhysicsNeMo or PyTorch models; automatic
+  sharded teacher generation; global normalization; Distributed Data Parallel
+  training; fully autoregressive held-out evaluation; checkpoint bundles; and
+  live-state deployment through the common `NewtonStepModel` and `NewtonEnv`
+  contracts.
+- Adds `TrainedNeRDModel.compile_for_inference()` for reusable, checkpoint-safe
+  `torch.compile` acceleration of NeRD rollouts and live Newton deployment.
+- Adds the public `examples/newton/` suite with complete training, evaluation,
+  figures, videos, and documentation: a differentiable ball surrogate trained
+  from Warp adjoints, MPM nozzle inverse design using Newton as an active-learning
+  oracle, a recreation of the NeRD Cartpole experiment, and an entity-aware NeRD
+  model replacing the contact-rich VBD solve for an RJ45 cable.
+- Adds beginner-oriented Newton integration documentation explaining Newton
+  physics state and solvers, PhysicsNeMo's role beyond plain PyTorch, NeRD
+  learned dynamics, distributed execution, and the end-to-end path from
+  simulator-generated teacher data to live learned deployment.
+- Adds QKV/output bias controls and native causal-attention forwarding to
+  `physicsnemo.nn.TimmSelfAttention`.
 
 ### Changed
 
@@ -53,6 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix NeRD distributed trainers to preserve the configured global loss with
+  uneven rank-local batches and make the RJ45 example report all held-out
+  trajectory shards through distributed evaluation.
 - Fixed `DefaultTrainingLoop` reading `DistributedManager.device` at the class
   level (a `property` descriptor) instead of `DistributedManager().device`, which
   left the loop's device set to a `property` object under an initialized
