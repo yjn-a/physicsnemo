@@ -35,16 +35,12 @@ Run (point PYTHONPATH at a Newton checkout):
 from __future__ import annotations
 
 import argparse
-import math
 from pathlib import Path
 
 import example_cartpole_nerd as nerd_ex
 import newton
-import newton.viewer
 import numpy as np
 import torch
-import warp as wp
-from PIL import Image, ImageDraw
 
 from physicsnemo.experimental.integrations.newton import (
     NeRDTrainingConfig,
@@ -52,30 +48,14 @@ from physicsnemo.experimental.integrations.newton import (
     fit_nerd,
     resolve_device,
 )
-
-
-def look_at(pos, target, fov=45.0):
-    """Pitch/yaw (degrees) so a Z-up camera at ``pos`` looks at ``target``."""
-    front = np.asarray(target, np.float64) - np.asarray(pos, np.float64)
-    front /= max(np.linalg.norm(front), 1e-9)
-    pitch = math.degrees(math.asin(float(np.clip(front[2], -1.0, 1.0))))
-    yaw = math.degrees(math.atan2(float(front[1]), float(front[0])))
-    return pitch, yaw
-
-
-def frame_from_bbox(lo, hi, *, azim, elev, fov=45.0, margin=1.4):
-    """Camera position + pitch/yaw that frames the bbox from ``azim``/``elev``."""
-    lo, hi = np.asarray(lo, np.float64), np.asarray(hi, np.float64)
-    center = 0.5 * (lo + hi)
-    diag = float(np.linalg.norm(hi - lo))
-    a, e = math.radians(azim), math.radians(elev)
-    front = np.array(
-        [math.cos(a) * math.cos(e), math.sin(a) * math.cos(e), math.sin(e)]
-    )
-    dist = (0.5 * max(diag, 1e-3)) / math.tan(math.radians(0.5 * fov)) * margin
-    pos = center - front * dist
-    pitch, yaw = look_at(pos, center, fov)
-    return wp.vec3(*pos.tolist()), pitch, yaw
+from physicsnemo.experimental.integrations.newton.visualization import (
+    capture_frame,
+    draw_text,
+    frame_bounding_box,
+    headless_viewer,
+    save_gif,
+    stack_horizontal,
+)
 
 
 def _train_nerd(args, device: str) -> object:
@@ -176,10 +156,7 @@ def _replay_frames(scene, viewer, traj_q, camera, label, args):
         viewer.begin_frame(i * scene.dt)
         viewer.log_state(state)
         viewer.end_frame()
-        image = Image.fromarray(viewer.get_frame().numpy().copy())
-        draw = ImageDraw.Draw(image)
-        draw.text((8, 8), label, fill=(255, 255, 255))
-        frames.append(image)
+        frames.append(draw_text(capture_frame(viewer), label))
     return frames
 
 
@@ -203,7 +180,9 @@ def _camera(scene, traj_q):
     lo[2] = min(lo[2], -1.3)
     hi[2] = max(hi[2], 1.5)
     span = np.maximum(hi - lo, 1.0)
-    return frame_from_bbox(lo - 0.12 * span, hi + 0.12 * span, azim=90.0, elev=0.0)
+    return frame_bounding_box(
+        lo - 0.12 * span, hi + 0.12 * span, azim=90.0, elev=0.0, margin=1.4
+    )
 
 
 def run(args: argparse.Namespace) -> str:
@@ -223,7 +202,7 @@ def run(args: argparse.Namespace) -> str:
     nerd_q = _roll_nerd(render_scene, trained, q0, qd0, args.frames, device)
 
     camera = _camera(render_scene, teacher_q)
-    viewer = newton.viewer.ViewerGL(width=args.width, height=args.height, headless=True)
+    viewer = headless_viewer(args.width, args.height)
     teacher_frames = _replay_frames(
         render_scene, viewer, teacher_q, camera, "analytical solver", args
     )
@@ -231,25 +210,13 @@ def run(args: argparse.Namespace) -> str:
         render_scene, viewer, nerd_q, camera, "scaled inline NeRD", args
     )
 
-    frames = [_side_by_side(a, b) for a, b in zip(teacher_frames, nerd_frames)]
+    frames = [
+        stack_horizontal([a, b], gap=4)
+        for a, b in zip(teacher_frames, nerd_frames)
+    ]
     path = out_dir / "cartpole_nerd.gif"
-    _save_gif(frames, path, args.fps)
+    save_gif(frames, path, fps=args.fps, palette=True)
     return str(path)
-
-
-def _side_by_side(left: Image.Image, right: Image.Image) -> Image.Image:
-    out = Image.new("RGB", (left.width + right.width + 4, left.height), (16, 16, 16))
-    out.paste(left, (0, 0))
-    out.paste(right, (left.width + 4, 0))
-    return out
-
-
-def _save_gif(frames, path: Path, fps: int) -> None:
-    duration = int(1000.0 / max(1, fps))
-    images = [f.convert("P", palette=Image.ADAPTIVE) for f in frames]
-    images[0].save(
-        path, save_all=True, append_images=images[1:], duration=duration, loop=0
-    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -266,7 +233,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--init-velocity", type=float, default=1.0)
     parser.add_argument("--torque-scale", type=float, default=1500.0)
     parser.add_argument("--epochs", type=int, default=150)
-    parser.add_argument("--iters-per-epoch", type=int, default=500)
+    parser.add_argument(
+        "--steps-per-epoch",
+        "--iters-per-epoch",
+        dest="steps_per_epoch",
+        type=int,
+        default=500,
+    )
     parser.add_argument("--context-frames", type=int, default=10)
     parser.add_argument("--n-layer", type=int, default=6)
     parser.add_argument("--n-head", type=int, default=12)

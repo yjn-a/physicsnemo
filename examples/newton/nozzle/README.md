@@ -13,7 +13,7 @@ as a black-box oracle rather than backpropagating through it.
 
 ## Problem overview
 
-The Newton scene fixes a lumpy "messy" inlet charge above a nozzle and asks for
+The Newton scene fixes a "messy" inlet charge above a nozzle and asks for
 the geometry that turns that messy upstream feed into a steady, on-target
 downstream mass flow. Every candidate uses the exact same inlet charge, so the
 optimizer must improve the shape of the nozzle, not the feed. The implicit-MPM
@@ -79,7 +79,7 @@ two files in this folder together. The MPM oracle runs on Warp's default device
 ### Running
 
 Full (best-performance) run. This spends a larger oracle budget for a
-converged convergence curve and a clean surrogate-parity plot:
+converged active-learning curve and a clean surrogate-parity plot:
 
 ```bash
 PYTHONPATH=/path/to/newton python examples/newton/nozzle/example_mpm_nozzle_design.py \

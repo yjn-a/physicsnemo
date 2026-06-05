@@ -181,6 +181,16 @@ def test_body_delta_round_trip_and_live_token_pack() -> None:
     recovered = _delta_to_body_state(current, _body_state_to_delta(current, next_state))
     assert torch.allclose(recovered[..., :3], next_state[..., :3], atol=1.0e-5)
     assert torch.allclose(recovered[..., 7:], next_state[..., 7:], atol=1.0e-5)
+
+    def _quat_angular_distance(q1, q2):
+        dot = (q1 * q2).sum(-1).abs().clamp(max=1.0)
+        return 2.0 * torch.acos(dot)
+
+    # Compare quaternions by angular distance: the quat<->rotvec round trip
+    # canonicalizes onto the w>=0 hemisphere, so allclose on raw components fails.
+    assert (
+        _quat_angular_distance(recovered[..., 3:7], next_state[..., 3:7]) < 1.0e-3
+    ).all()
     state = SimpleNamespace(
         body_q=torch.tensor([[1.0, 2.0, 3.0, 0.0, 0.0, 0.0, -2.0]]),
         body_qd=torch.arange(6, dtype=torch.float32).reshape(1, 6),
@@ -385,7 +395,7 @@ def test_generic_training_and_runtime_use_registry_model_name() -> None:
     assert loaded.frame_dt == pytest.approx(0.1)
 
 
-def test_compiled_inference_preserves_rollout_and_checkpoint(monkeypatch) -> None:
+def test_compiled_inference_wiring_and_checkpoint(monkeypatch) -> None:
     codec = NeRDParticleStateCodec(_model())
     model = FullyConnected(
         in_features=6,

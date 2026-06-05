@@ -539,6 +539,13 @@ standard :func:`fit_nerd` workflow.
 
 .. autofunction:: load_example_scene
 
+:class:`~physicsnemo.experimental.integrations.newton.worlds.WorldView` is
+imported from the ``...newton.worlds`` submodule and groups a many-world model's
+flat per-entity arrays into per-world reductions.
+
+.. autoclass:: physicsnemo.experimental.integrations.newton.worlds.WorldView
+    :members:
+
 .. currentmodule:: physicsnemo.experimental.integrations.newton.nerd
 
 .. autoclass:: JointLayout
@@ -578,3 +585,37 @@ standard :func:`fit_nerd` workflow.
     :members:
 
 .. autofunction:: evaluate_nerd
+
+Scene visualization helpers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Shared helpers used by the bundled Newton example renderers to frame a Z-up
+camera, capture frames from Newton's headless GL viewer, and compose them into
+an animated GIF. They live in the ``...newton.visualization`` submodule and are
+not re-exported from the package root.
+
+.. important::
+
+    :func:`capture_frame` requires a **CUDA** viewer device. Newton's
+    ``ViewerGL.get_frame`` reads frames back through GL/CUDA interop, so a
+    non-CUDA viewer device segfaults when CUDA is available. Build the model on
+    CUDA (for example, pass ``--newton-device cuda``) so the viewer runs on CUDA;
+    :func:`capture_frame` raises a clear error rather than segfaulting otherwise.
+
+.. currentmodule:: physicsnemo.experimental.integrations.newton.visualization
+
+.. autofunction:: look_at
+
+.. autofunction:: frame_bounding_box
+
+.. autofunction:: aim_camera
+
+.. autofunction:: headless_viewer
+
+.. autofunction:: capture_frame
+
+.. autofunction:: stack_horizontal
+
+.. autofunction:: draw_text
+
+.. autofunction:: save_gif

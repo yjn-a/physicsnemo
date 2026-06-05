@@ -260,7 +260,8 @@ PYTHONPATH=/path/to/newton uv run python \
     --samples 8 --val-samples 4 --epochs 20 --horizon 8 \
     --hidden-dim 32 --depth 2 --benchmark-targets 2 \
     --surrogate-starts 4 --surrogate-steps 20 --screened-candidates 2 \
-    --refine-steps 3 --newton-device cuda --torch-device cuda
+    --refine-steps 3 --min-nominal-miss 0.3 \
+    --newton-device cuda --torch-device cuda
 ```
 
 Outputs are written under `examples/newton/diffsim/outputs/ball/` and copied to

@@ -4285,13 +4285,13 @@ wheels = [
 
 [[package]]
 name = "newton"
-version = "1.2.0"
+version = "1.2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "warp-lang" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f1/28/076aa9401ee61bc76cc6ccb5c22b26824dd5a749ed5d2c4eb39171cc36e1/newton-1.2.0-py3-none-any.whl", hash = "sha256:5a90b7299912399978f29b2c1f38968ba2dbe9cb908ce961c92ec6b84fcb1386", size = 4283316, upload-time = "2026-05-12T19:06:10.362Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/a2/37101b824e0d444875d941ad6b41f64c1fe3829272d591d6a7ad07819790/newton-1.2.1-py3-none-any.whl", hash = "sha256:a5eb8bbdfb6033b272a8542b86e4f250b110122cd359bda06e1fcf162ddf77eb", size = 4288070, upload-time = "2026-06-04T18:28:57.296Z" },
 ]
 
 [package.optional-dependencies]
@@ -4303,13 +4303,13 @@ sim = [
 
 [[package]]
 name = "newton-actuators"
-version = "0.1.1"
+version = "0.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "warp-lang" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3a/6e/f1a82265e4848cbb5ee146b3487bb89a13f45f91e377abce284e7ad596df/newton_actuators-0.1.1-py3-none-any.whl", hash = "sha256:b94f1ca764107db7d0f18a303e9b5ab3451aa25d5d0d9a0a46714c728059e887", size = 37577, upload-time = "2026-05-29T09:57:21.562Z" },
+    { url = "https://files.pythonhosted.org/packages/53/ee/3119604cad4ca894fb80ef8ccd06b6bbd0b485b38ddc152ca753c67e0e76/newton_actuators-0.1.0-py3-none-any.whl", hash = "sha256:ba08923d12faaed6ef2b36d06948321425aee11d2f67c43cbd74d88a2649acce", size = 25990, upload-time = "2026-01-28T10:17:14.975Z" },
 ]
 
 [[package]]

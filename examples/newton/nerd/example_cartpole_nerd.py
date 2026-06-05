@@ -321,7 +321,7 @@ def evaluate_cartpole(
     torch_device = torch.device(device)
     problem = cartpole_problem(scene, fixed_init=(init_q, init_qd))
     problem.reset(np.random.default_rng(0))
-    states = [problem.codec.read(problem.state()).to(torch_device)]
+    states = [problem.codec.read(problem.get_state()).to(torch_device)]
     inputs = torch.zeros(
         problem.batch_size,
         max(horizons),
@@ -332,7 +332,7 @@ def evaluate_cartpole(
     start = time.perf_counter()
     for frame in range(max(horizons)):
         problem.advance(inputs[:, frame], frame)
-        states.append(problem.codec.read(problem.state()).to(torch_device))
+        states.append(problem.codec.read(problem.get_state()).to(torch_device))
     _sync(torch_device)
     teacher_step_ms = (time.perf_counter() - start) * 1000.0 / max(horizons)
     teacher = torch.stack(states, dim=1)
@@ -640,7 +640,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--init-velocity", type=float, default=1.0)
     parser.add_argument("--torque-scale", type=float, default=1500.0)
     parser.add_argument("--epochs", type=int, default=200)
-    parser.add_argument("--iters-per-epoch", type=int, default=500)
+    parser.add_argument(
+        "--steps-per-epoch",
+        "--iters-per-epoch",
+        dest="steps_per_epoch",
+        type=int,
+        default=500,
+    )
     parser.add_argument(
         "--batch-size",
         type=int,

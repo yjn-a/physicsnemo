@@ -162,6 +162,25 @@ def test_field_to_torch_warp_zero_copy_cpu() -> None:
     assert torch.equal(view, torch.tensor([4.0, 5.0, 6.0]))  # aliases the Warp buffer
 
 
+def test_field_to_torch_warp_zero_copy_writeback_cpu() -> None:
+    array = wp.array([1.0, 2.0, 3.0], dtype=wp.float32, device="cpu")
+    view = field_to_torch(array)
+    with torch.no_grad():
+        view[0] = 5.0
+    assert array.numpy()[0] == 5.0  # Torch write reaches the Warp buffer
+
+
+def test_body_view_component_setters_write_back_into_warp_arrays() -> None:
+    body_q = wp.zeros((2, 7), dtype=wp.float32, device="cpu")
+    body_qd = wp.zeros((2, 6), dtype=wp.float32, device="cpu")
+    view = bodies(SimpleNamespace(body_q=body_q, body_qd=body_qd))
+    view.positions = [1.0, 2.0, 3.0]
+    view.linear_velocities = [4.0, 5.0, 6.0]
+    assert np.allclose(body_q.numpy()[:, :3], [[1, 2, 3], [1, 2, 3]])
+    assert np.allclose(body_qd.numpy()[:, :3], [[4, 5, 6], [4, 5, 6]])
+    assert np.allclose(body_q.numpy()[:, 3:], 0.0)  # other components preserved
+
+
 def test_field_to_torch_warp_zero_copy_cuda() -> None:
     _skip_without_cuda()
     array = wp.array([1.0, 2.0, 3.0], dtype=wp.float32, device="cuda")
@@ -183,6 +202,25 @@ def test_assign_value_into_warp_torch_numpy() -> None:
     numpy_target = np.zeros(2)
     _assign_value(numpy_target, torch.tensor([6.0, 7.0]))
     assert np.allclose(numpy_target, [6.0, 7.0])
+
+
+def test_assign_value_writes_cuda_torch_tensor_into_warp_array() -> None:
+    # A CUDA Torch source must land in the Warp array on device. wp.array.assign()
+    # routes through host NumPy and cannot represent a CUDA tensor, so _assign_value
+    # writes through the array's Torch view instead.
+    _skip_without_cuda()
+    warp_array = wp.zeros(3, dtype=wp.float32, device="cuda")
+    _assign_value(warp_array, torch.tensor([1.0, 2.0, 3.0], device="cuda"))
+    wp.synchronize_device("cuda")
+    assert np.allclose(warp_array.numpy(), [1.0, 2.0, 3.0])
+
+    state = SimpleNamespace(
+        particle_q=wp.zeros((2, 3), dtype=wp.float32, device="cuda"),
+        particle_qd=wp.zeros((2, 3), dtype=wp.float32, device="cuda"),
+    )
+    particles(state).velocities = torch.full((2, 3), 5.0, device="cuda")
+    wp.synchronize_device("cuda")
+    assert np.allclose(state.particle_qd.numpy(), 5.0)
 
 
 def test_assign_value_and_write_state_fields_support_leaf_tensors() -> None:
@@ -1175,14 +1213,18 @@ def test_trajectory_dataset_normalizes() -> None:
     from physicsnemo.datapipes import DataLoader
     from physicsnemo.experimental.integrations.newton import trajectory_dataset
 
+    torch.manual_seed(0)
     traj = torch.randn(40, 3) * 5.0 + 2.0
     dataset = trajectory_dataset(traj, window=4, horizon=1, normalize=True)
-    inputs = torch.cat(
-        [b["input"].reshape(-1, 3) for b in DataLoader(dataset, batch_size=8)]
-    )
+    batches = list(DataLoader(dataset, batch_size=8))
+    inputs = torch.cat([b["input"].reshape(-1, 3) for b in batches])
     assert (
         inputs.mean().abs() < 0.3 and abs(float(inputs.std()) - 1.0) < 0.3
     )  # roughly standardized
+    targets = torch.cat([b["target"].reshape(-1, 3) for b in batches])
+    assert (
+        targets.mean().abs() < 0.4 and abs(float(targets.std()) - 1.0) < 0.4
+    )  # targets share the input statistics
 
 
 # --------------------------------------------------------------------------- #

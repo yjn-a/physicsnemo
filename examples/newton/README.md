@@ -3,22 +3,22 @@
 
 These examples connect [**Newton**](https://github.com/newton-physics/newton), a
 GPU-accelerated physics engine built on Warp, to **PhysicsNeMo**, a physics-AI
-training framework. Newton owns the world and the time-stepping. PhysicsNeMo
-owns the models, training, reusable optimization/learning workflows, and
-deployment paths. Supported live Newton fields cross the learning boundary as
-zero-copy Warp-to-Torch views; reporting and other application logic remain
-ordinary Python.
+training framework. The division of labor is simple: Newton owns the world and
+the time-stepping, while PhysicsNeMo owns the models, training, reusable
+optimization/learning workflows, and deployment paths. Live Newton fields cross
+the learning boundary as zero-copy Warp-to-Torch views, and everything else
+(reporting, plotting, and your own application logic) stays ordinary Python.
 
-The reusable API currently lives under `physicsnemo.experimental` and may change
-as the integration matures.
+The reusable API currently lives under `physicsnemo.experimental` and may still
+change as the integration matures.
 
 Every example here lives inside PhysicsNeMo and changes nothing in Newton. Some
-adapt stock Newton scenes; others build a problem-specific scene locally. The
-reusable machinery lives in the
-[PhysicsNeMo Newton integration API](https://docs.nvidia.com/physicsnemo/latest/physicsnemo/api/physicsnemo.experimental.integrations.newton.html).
-Each
-example only declares the physics-specific pieces (the observation, the loss,
-the design parameters).
+adapt stock Newton scenes, others build a problem-specific scene locally, and
+[Bring your own Newton scene](#bring-your-own-newton-scene) shows how to do
+either with your own physics. The reusable machinery lives in the
+[PhysicsNeMo Newton integration API](https://docs.nvidia.com/physicsnemo/latest/physicsnemo/api/physicsnemo.experimental.integrations.newton.html),
+so each example only declares the physics-specific pieces (the observation, the
+loss, the design parameters).
 
 ![Newton plus PhysicsNeMo integration example suite](../../docs/img/newton/newton_overview.png)
 
@@ -72,13 +72,13 @@ These readable properties are live Torch views over Newton's Warp arrays. A
 read does not require a host copy, and writing through a setter changes the
 simulation state.
 
-You do not need to write Warp kernels for normal rollouts, datasets, NeRD
-training, or simulator-as-oracle optimization. Newton uses Warp internally; the
-integration presents the learning boundary as Torch tensors. A typical public
-user provides a Newton scene, an observation, a distribution of initial
-conditions/controls, and a task metric. PhysicsNeMo provides the lifecycle,
-data bridge, model/training workflow, distributed synchronization, evaluation,
-and deployment adapters.
+You don't need to write Warp kernels for normal rollouts, datasets, NeRD
+training, or simulator-as-oracle optimization. Newton uses Warp internally, but
+the integration presents the learning boundary as Torch tensors. In practice you
+provide a Newton scene, an observation, a distribution of initial
+conditions/controls, and a task metric, and PhysicsNeMo provides the rest: the
+lifecycle, data bridge, model/training workflow, distributed synchronization,
+evaluation, and deployment adapters.
 
 ### Smallest complete rollout
 
@@ -116,7 +116,8 @@ print(rollout.observations.shape)  # torch.Size([61, 6])
 Newton builds and advances the ball scene. PhysicsNeMo provides the headless
 scene adapter, lifecycle, readable zero-copy state, and Torch trajectory. The
 `observe` function is intentionally plain Python: it defines exactly which
-physical values the learning problem sees. `from_scene(...)` resets from the
+physical values the learning problem sees. `from_example(...)` builds the
+example headlessly and wraps it via `from_scene(...)`, which resets from the
 scene's authored initial state and reuses supplied contacts unless
 `collide_each_substep=True` is requested.
 
@@ -144,7 +145,7 @@ from physicsnemo.experimental.integrations.newton import ResidualDynamics, traje
 
 dataset = trajectory_dataset(rollout.observations, window=8, horizon=1)
 loader = DataLoader(dataset, batch_size=32)
-model = ResidualDynamics.mlp(state_dim=6).to(device)
+model = ResidualDynamics.mlp(state_dim=6).to(initial.device)
 optimizer = torch.optim.AdamW(model.parameters(), lr=1.0e-3)
 
 for batch in loader:
@@ -160,6 +161,97 @@ differentiable physics gradients, active learning, causal history, distributed
 teacher generation, global evaluation, or deployment as a learned solver step.
 The full beginner-oriented API guide is the
 [Newton integration documentation](https://docs.nvidia.com/physicsnemo/latest/physicsnemo/api/physicsnemo.experimental.integrations.newton.html).
+
+## Bring your own Newton scene
+
+The examples in this folder import their physics straight from `newton.examples`
+(the diffsim ball, the contact-rich RJ45 plug, and so on) and wrap it in a
+single call. Your own physics works exactly the same way, because PhysicsNeMo
+never requires a custom scene type. It only reads a few attributes off whatever
+scene object you hand it, so there is nothing PhysicsNeMo-specific to learn on
+the Newton side.
+
+### What PhysicsNeMo needs from a scene
+
+`NewtonEnv` looks for a small, duck-typed set of attributes on the scene:
+
+| Attribute | Required? | Purpose |
+| --- | --- | --- |
+| `model` | Yes | The Newton `Model`: bodies, particles, shapes, joints, and materials |
+| `solver` | Yes | The numerical solver that advances the state |
+| `state_0` (or `states[0]`) | Optional | Authored initial state restored on `reset()` |
+| `control` | Optional | Per-step control buffer (actuator targets, forces) |
+| `contacts`, `pipeline` (or `collision_pipeline`) | Optional | Contacts and the collision pipeline |
+| `sim_substeps` + `sim_dt` (or `frame_dt`) | Optional | Timing; used to preserve the frame duration |
+
+Only `model` and `solver` are mandatory. Anything else that is missing is simply
+skipped, and PhysicsNeMo falls back to sensible defaults (for example,
+allocating fresh state buffers on every `reset()`).
+
+### Option A: write a Newton `Example` class
+
+A Newton example is just a class whose `__init__(self, viewer, args)` builds the
+world. PhysicsNeMo constructs it headlessly for you, passing Newton's no-op
+`ViewerNull`, so you never open a window or capture a CUDA graph:
+
+```python
+import newton
+import torch
+
+from physicsnemo.experimental.integrations.newton import NewtonEnv, bodies
+
+
+class MyScene:
+    def __init__(self, viewer, args=None):
+        builder = newton.ModelBuilder()
+        # ... add bodies/particles/joints/shapes and set the initial state ...
+        self.model = builder.finalize()
+        self.solver = newton.solvers.SolverSemiImplicit(self.model)
+        self.state_0 = self.model.state()
+        self.state_1 = self.model.state()
+        self.control = self.model.control()
+        self.sim_substeps = 4
+        self.sim_dt = (1.0 / 60.0) / self.sim_substeps
+
+
+def observe(state):
+    rig = bodies(state)
+    return torch.cat((rig.positions.reshape(-1), rig.linear_velocities.reshape(-1)))
+
+
+env = NewtonEnv.from_example(MyScene, observe=observe)
+env.reset()
+trajectory = env.rollout(steps=120).observations
+```
+
+Want command-line knobs? Add a `create_parser()` classmethod that returns an
+`argparse.ArgumentParser`; `from_example` parses it with no arguments, and you
+can override individual values with `arg_overrides={...}`. Stock Newton examples
+that capture a CUDA graph in `__init__` work unchanged, the headless loader
+skips that capture and drives its own rollouts.
+
+### Option B: skip the class and wrap a model or scene directly
+
+You do not actually need the `Example` convention. If you already have a built
+scene object, pass it to `NewtonEnv.from_scene(...)`. If you only have a Newton
+`model`, hand it to `NewtonEnv.from_model(...)`, which attaches a default
+`SolverSemiImplicit` and builds a collision pipeline when the model has shapes.
+
+| Starting point | Use this | Notes |
+| --- | --- | --- |
+| A class from `newton.examples`, or your own following the convention | `NewtonEnv.from_example(MyScene, ...)` | Built headlessly for you |
+| An already-constructed scene object | `NewtonEnv.from_scene(scene, ...)` | Reads the attributes in the table above |
+| A bare Newton `model` | `NewtonEnv.from_model(model, ...)` | Adds a default solver and collisions |
+
+### From your scene to a learning workflow
+
+Once your scene is wrapped in a `NewtonEnv`, every workflow in this folder is
+available with no extra glue. Reuse `env` directly for rollouts, differentiable
+training, and surrogate fitting, or hand it to `NeRDProblem.from_env(env, ...)`
+to learn and deploy a replacement Newton step. The [nerd](./nerd/) example is
+the most complete reference: it imports the stock RJ45 plug scene, defines its
+own insertion command, and trains a learned stand-in for the contact solver,
+exactly the pattern you would follow for your own scene.
 
 ## Examples
 
@@ -198,7 +290,7 @@ repository root:
 PYTHONPATH=/path/to/newton uv run python examples/newton/diffsim/example_diffsim_ball_surrogate_bptt.py
 PYTHONPATH=/path/to/newton uv run python examples/newton/nozzle/example_mpm_nozzle_design.py
 PYTHONPATH=/path/to/newton uv run python examples/newton/nerd/example_cartpole_nerd.py
-PYTHONPATH=/path/to/newton uv run python examples/newton/nerd/example_rj45_nerd.py --smoke
+PYTHONPATH=/path/to/newton uv run python examples/newton/nerd/example_rj45_nerd.py --smoke --device cuda
 ```
 
 GPU is recommended for the MPM and contact examples. Training and optimization

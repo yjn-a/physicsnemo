@@ -61,6 +61,12 @@ from nozzle_scene import (
 )
 from PIL import Image, ImageDraw, ImageFont
 
+from physicsnemo.experimental.integrations.newton.visualization import (
+    aim_camera,
+    headless_viewer,
+    save_gif,
+)
+
 NOZZLE_COLOR = (0.46, 0.72, 0.0)
 NOZZLE_ROUGHNESS = 0.45
 NOZZLE_METALLIC = 0.15
@@ -68,42 +74,6 @@ MESH_HALF_R = 0.0815  # nozzle inlet radius + wall, from the design bounds
 VERIFIED_MID_CAMERA = (
     "center=[0,0,0.393] diag=0.450 -> pos=[-0.491,-0.701,0.739] pitch=-22 yaw=55"
 )
-
-
-def frame_camera(
-    viewer: newton.viewer.ViewerGL,
-    lo: np.ndarray,
-    hi: np.ndarray,
-    *,
-    azim: float = 55.0,
-    elev: float = -22.0,
-    fov: float = 45.0,
-    margin: float = 1.7,
-) -> None:
-    """Aim the GL camera at the bbox center from (azim, elev), fit to ``fov``.
-
-    Derives the look-at analytically. The Z-up ``Camera.get_front`` builds the
-    view direction as ``front = (cos(yaw)cos(pitch), sin(yaw)cos(pitch),
-    sin(pitch))`` in degrees, so for a desired direction ``f`` (from camera
-    toward target) we invert it exactly: ``pitch = asin(f_z)``,
-    ``yaw = atan2(f_y, f_x)``. This round-trips to 4 dp. ``set_camera`` must be
-    called AFTER ``set_model`` because ``set_model`` rebuilds the camera.
-    """
-    lo = np.asarray(lo, dtype=np.float64)
-    hi = np.asarray(hi, dtype=np.float64)
-    center = 0.5 * (lo + hi)
-    diag = float(np.linalg.norm(hi - lo))
-    el, az = np.radians(elev), np.radians(azim)
-    front = np.array(
-        [np.cos(az) * np.cos(el), np.sin(az) * np.cos(el), np.sin(el)],
-        dtype=np.float64,
-    )
-    front /= np.linalg.norm(front)
-    dist = (0.5 * diag) / np.tan(np.radians(0.5 * fov)) * margin
-    pos = center - front * dist
-    pitch = float(np.degrees(np.arcsin(np.clip(front[2], -1.0, 1.0))))
-    yaw = float(np.degrees(np.arctan2(front[1], front[0])))
-    viewer.set_camera(wp.vec3(*pos.astype(np.float32)), pitch, yaw)
 
 
 def scene_bbox(
@@ -185,12 +155,12 @@ def render_designs(
     solver = make_mpm_solver(model, opts)
     s0, s1 = model.state(), model.state()
 
-    viewer = newton.viewer.ViewerGL(width=args.width, height=args.height, headless=True)
+    viewer = headless_viewer(args.width, args.height)
     viewer.set_model(model)
     # Color the nozzle shapes for contrast against the particles.
     viewer.show_particles = True
     lo0, hi0 = scene_bbox(model, s0.particle_q.numpy(), offsets, opts)
-    frame_camera(viewer, lo0, hi0, azim=args.azim, elev=args.elev, margin=args.margin)
+    aim_camera(viewer, lo0, hi0, azim=args.azim, elev=args.elev, margin=args.margin)
 
     sim_dt = 1.0 / (opts.fps * opts.substeps)
     n_frames = max(1, int(opts.sim_time * opts.fps))
@@ -208,7 +178,7 @@ def render_designs(
         lo, hi = scene_bbox(model, s0.particle_q.numpy(), offsets, opts)
         ema_lo = 0.85 * ema_lo + 0.15 * lo  # low-pass so the camera does not jitter
         ema_hi = 0.85 * ema_hi + 0.15 * hi
-        frame_camera(
+        aim_camera(
             viewer, ema_lo, ema_hi, azim=args.azim, elev=args.elev, margin=args.margin
         )
         viewer.begin_frame(t)
@@ -219,7 +189,6 @@ def render_designs(
             rgb = draw_labels(rgb, labels)
         frames.append(Image.fromarray(rgb))
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     if not frames:
         raise RuntimeError("no frames captured")
     # Probe: bail loudly if the first frame is essentially empty (camera miss).
@@ -228,14 +197,7 @@ def render_designs(
         print(
             "[render_nozzle] WARNING: first frame is nearly uniform; check the camera."
         )
-    frames[0].save(
-        out_path,
-        save_all=True,
-        append_images=frames[1:],
-        duration=int(1000.0 / args.gif_fps),
-        loop=0,
-        optimize=False,
-    )
+    save_gif(frames, out_path, fps=args.gif_fps)
     print(f"[render_nozzle] wrote {out_path} ({len(frames)} frames)")
     return out_path
 
@@ -340,11 +302,11 @@ def render_manual(
         lo - [pad, pad, 0.0], hi + [pad, pad, 0.0], -opts.floor_thickness
     )
 
-    viewer = newton.viewer.ViewerGL(width=args.width, height=args.height, headless=True)
+    viewer = headless_viewer(args.width, args.height)
     viewer.set_model(
         model
     )  # sets the Z-up camera convention; we draw geometry ourselves
-    frame_camera(viewer, lo, hi, azim=azim, elev=elev, margin=margin)
+    aim_camera(viewer, lo, hi, azim=azim, elev=elev, margin=margin)
 
     sim_dt = 1.0 / (opts.fps * opts.substeps)
     n_frames = max(1, int(opts.sim_time * opts.fps))
@@ -380,17 +342,9 @@ def render_manual(
         frames.append(Image.fromarray(rgb))
     viewer.close()
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     if not frames:
         raise RuntimeError("no frames captured")
-    frames[0].save(
-        out_path,
-        save_all=True,
-        append_images=frames[1:],
-        duration=int(1000.0 / args.gif_fps),
-        loop=0,
-        optimize=False,
-    )
+    save_gif(frames, out_path, fps=args.gif_fps)
     print(f"[render_nozzle] wrote {out_path} ({len(frames)} frames, {n} worlds)")
     return out_path
 

@@ -421,12 +421,12 @@ GraphCastNet = "physicsnemo.models.graphcast:GraphCastNet"
 # MeshGraphNets
 MeshGraphNet = "physicsnemo.models.meshgraphnet:MeshGraphNet"
 BiStrideMeshGraphNet = "physicsnemo.models.meshgraphnet:BiStrideMeshGraphNet"
+MeshGraphKAN = "physicsnemo.models.meshgraphnet:MeshGraphKAN"
+HybridMeshGraphNet = "physicsnemo.models.meshgraphnet:HybridMeshGraphNet"
 
 # NeRD (Neural Robot Dynamics)
 NeRDTransformer = "physicsnemo.experimental.models.nerd:NeRDTransformer"
 NeRDEntityTransformer = "physicsnemo.experimental.models.nerd:NeRDEntityTransformer"
-MeshGraphKAN = "physicsnemo.models.meshgraphnet:MeshGraphKAN"
-HybridMeshGraphNet = "physicsnemo.models.meshgraphnet:HybridMeshGraphNet"
 
 # MLP
 FullyConnected = "physicsnemo.models.mlp:FullyConnected"

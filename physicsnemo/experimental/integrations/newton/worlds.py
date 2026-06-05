@@ -34,6 +34,9 @@ It is the row-companion to :mod:`physicsnemo.experimental.integrations.newton.st
 views answer "which columns are position?"; this view answers "which rows are
 world ``w``?".
 
+    from physicsnemo.experimental.integrations.newton.worlds import WorldView
+    from physicsnemo.experimental.integrations.newton import particles
+
     worlds = WorldView(env.model)                       # particle entity by default
     z = particles(env.state).positions[:, 2]            # (num_particles,)
     mean_height = worlds.per_world_mean(z)              # (world_count,)

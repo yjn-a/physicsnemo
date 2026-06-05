@@ -39,6 +39,11 @@ from physicsnemo.experimental.integrations.newton import (
     TrainedNeRDModel,
     resolve_device,
 )
+from physicsnemo.experimental.integrations.newton.visualization import (
+    headless_viewer,
+    save_gif,
+    stack_horizontal,
+)
 
 
 def make_scene(viewer: newton.viewer.ViewerGL) -> RJ45Scene:
@@ -189,15 +194,8 @@ def save_comparison(
                 f"seat error {nerd_seat_errors[index]:.2f} mm",
             ],
         )
-        images.append(Image.fromarray(np.concatenate((left, right), axis=1)))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    images[0].save(
-        path,
-        save_all=True,
-        append_images=images[1:],
-        duration=int(1000 / max(fps, 1)),
-        loop=0,
-    )
+        images.append(stack_horizontal([left, right]))
+    save_gif(images, path, fps=fps)
 
 
 def parse_args() -> argparse.Namespace:
@@ -236,7 +234,7 @@ def main() -> None:
     wp.set_device(device)
     trained = TrainedNeRDModel.load(args.checkpoint, device=device)
 
-    viewer = newton.viewer.ViewerGL(width=args.width, height=args.height, headless=True)
+    viewer = headless_viewer(args.width, args.height)
     try:
         vbd_scene = make_scene(viewer)
         vbd_frames, vbd_ms, vbd_seat_errors = render_vbd(

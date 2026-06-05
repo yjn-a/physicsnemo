@@ -39,49 +39,24 @@ Run (point PYTHONPATH at a Newton checkout):
 from __future__ import annotations
 
 import argparse
-import math
 from pathlib import Path
 
 import example_diffsim_ball_surrogate_bptt as ball_mod
-import newton.viewer
+import newton
 import numpy as np
 import torch
 import warp as wp
-from PIL import Image
 
 from physicsnemo.experimental.integrations.newton import (
     field_to_torch,
     optimize_field_in_newton_multistart,
 )
-
-
-def look_at(pos, target, fov=45.0):
-    """Pitch/yaw (degrees) so a Z-up camera at ``pos`` looks at ``target``.
-
-    Inverts ``Camera.get_front`` for the Z-up branch:
-        front = (cos(yaw)cos(pitch), sin(yaw)cos(pitch), sin(pitch))
-    so pitch = asin(front_z), yaw = atan2(front_y, front_x).
-    """
-    front = np.asarray(target, np.float64) - np.asarray(pos, np.float64)
-    front /= max(np.linalg.norm(front), 1e-9)
-    pitch = math.degrees(math.asin(float(np.clip(front[2], -1.0, 1.0))))
-    yaw = math.degrees(math.atan2(float(front[1]), float(front[0])))
-    return pitch, yaw
-
-
-def frame_from_bbox(lo, hi, *, azim, elev, fov=45.0, margin=1.3):
-    """Camera position + pitch/yaw that frames the bbox from ``azim``/``elev``."""
-    lo, hi = np.asarray(lo, np.float64), np.asarray(hi, np.float64)
-    center = 0.5 * (lo + hi)
-    diag = float(np.linalg.norm(hi - lo))
-    a, e = math.radians(azim), math.radians(elev)
-    front = np.array(
-        [math.cos(a) * math.cos(e), math.sin(a) * math.cos(e), math.sin(e)]
-    )
-    dist = (0.5 * max(diag, 1e-3)) / math.tan(math.radians(0.5 * fov)) * margin
-    pos = center - front * dist
-    pitch, yaw = look_at(pos, center, fov)
-    return wp.vec3(*pos.tolist()), pitch, yaw
+from physicsnemo.experimental.integrations.newton.visualization import (
+    aim_camera,
+    capture_frame,
+    headless_viewer,
+    save_gif,
+)
 
 
 def _build_ball(args):
@@ -131,11 +106,10 @@ def _build_ball(args):
     return env, plan, np.asarray(target, np.float32)
 
 
-def _viewer(width, height):
-    return newton.viewer.ViewerGL(width=width, height=height, headless=True)
-
-
 def _log_target(viewer, target, color=(0.95, 0.2, 0.55)):
+    # Build the warp arrays on the viewer's device so they match the device the
+    # viewer launches its render kernels on (model.device, set by set_model);
+    # arrays left on warp's default device would mismatch and crash log_shapes.
     viewer.log_shapes(
         "/target",
         newton.GeoType.BOX,
@@ -143,8 +117,9 @@ def _log_target(viewer, target, color=(0.95, 0.2, 0.55)):
         wp.array(
             [wp.transform(tuple(float(x) for x in target), wp.quat_identity())],
             dtype=wp.transform,
+            device=viewer.device,
         ),
-        wp.array([wp.vec3(*color)], dtype=wp.vec3),
+        wp.array([wp.vec3(*color)], dtype=wp.vec3, device=viewer.device),
     )
 
 
@@ -154,11 +129,15 @@ def _log_trajectory(viewer, points, color=(0.1, 0.85, 0.3)):
     if not points:
         return
     arr = np.asarray(points, np.float32)
+    # Match the viewer's device (see _log_target) so log_points' kernel launch and
+    # the arrays agree. radii is one float32 value per point.
     viewer.log_points(
         "/trajectory",
-        wp.array(arr, dtype=wp.vec3),
-        radii=0.05,
-        colors=wp.array([wp.vec3(*color)] * len(arr), dtype=wp.vec3),
+        wp.array(arr, dtype=wp.vec3, device=viewer.device),
+        radii=wp.full(len(arr), 0.05, dtype=wp.float32, device=viewer.device),
+        colors=wp.array(
+            [wp.vec3(*color)] * len(arr), dtype=wp.vec3, device=viewer.device
+        ),
     )
 
 
@@ -197,14 +176,14 @@ def render_newton_gif(
         end = int(dist.argmin())
         frame_idx, track = frame_idx[: end + 1], track[: end + 1]
 
-    viewer = _viewer(args.width, args.height)
+    viewer = headless_viewer(args.width, args.height)
     viewer.set_model(env.model)
     viewer.show_particles = True
     # frame the whole trajectory together with the target so both stay in view
     pts = np.vstack([track, np.asarray(target, np.float32)[None]])
     span = np.maximum(pts.max(0) - pts.min(0), 0.3)
     lo, hi = pts.min(0) - 0.22 * span, pts.max(0) + 0.22 * span
-    viewer.set_camera(*frame_from_bbox(lo, hi, azim=args.azim, elev=args.elev))
+    aim_camera(viewer, lo, hi, azim=args.azim, elev=args.elev)
 
     frames, accum = [], []
     for k, i in enumerate(frame_idx):
@@ -214,18 +193,10 @@ def render_newton_gif(
         _log_trajectory(viewer, accum)
         _log_target(viewer, target)
         viewer.end_frame()
-        frames.append(Image.fromarray(viewer.get_frame().numpy()))
+        frames.append(capture_frame(viewer))
     frames.extend([frames[-1]] * hold_frames)
-    _save_gif(frames, path, args.fps)
+    save_gif(frames, path, fps=args.fps)
     return frames
-
-
-def _save_gif(frames, path, fps):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    duration = int(1000.0 / max(1, fps))
-    frames[0].save(
-        path, save_all=True, append_images=frames[1:], duration=duration, loop=0
-    )
 
 
 def run(args):
@@ -278,8 +249,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--opt-samples", type=int, default=64)
     p.add_argument("--opt-steps", type=int, default=120)
     p.add_argument("--seed", type=int, default=123)
-    p.add_argument("--newton-device", default="cpu")
-    p.add_argument("--torch-device", default="cpu")
+    # Default to CUDA when present: headless GL frame capture (ViewerGL.get_frame)
+    # only works on a CUDA viewer device, and the viewer device follows the model
+    # device. On a CPU-only box CUDA interop is absent, so get_frame's copy fallback
+    # makes CPU capture work too. See NEWTON_VIEWER_BUGS.md.
+    default_device = "cuda" if torch.cuda.is_available() else "cpu"
+    p.add_argument("--newton-device", default=default_device)
+    p.add_argument("--torch-device", default=default_device)
     return p.parse_args()
 
 

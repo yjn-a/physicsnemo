@@ -58,14 +58,18 @@ def field_to_torch(
 def _assign_value(target: Any, value: Any) -> None:
     """Write ``value`` into a Newton/Warp, Torch, or NumPy ``target`` in place.
 
-    Assignment is an inference/state-mutation operation, not a differentiable
-    Torch operation. Torch targets are therefore updated under ``no_grad``.
+    Assignment mutates simulation state in place and is not part of Torch's
+    autograd graph; Torch targets are therefore updated under ``no_grad`` so no
+    gradients are recorded.
     """
 
     if isinstance(target, wp.array):
         if isinstance(value, torch.Tensor):
-            with torch_warp_stream(target.device):
-                target.assign(value.detach().contiguous())
+            # Write through the array's zero-copy Torch view so a GPU-resident
+            # tensor stays on device. wp.array.assign() routes its source through
+            # a host NumPy array, which cannot represent a CUDA tensor.
+            with torch_warp_stream(target.device), torch.no_grad():
+                field_to_torch(target).copy_(value.detach())
             return
         target.assign(value)
         return

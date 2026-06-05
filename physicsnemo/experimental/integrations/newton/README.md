@@ -71,10 +71,10 @@ trajectory = env.rollout(steps=60).observations
 ```
 
 `NewtonEnv` owns reset, force clearing, collisions, substeps, solver calls, and
-state-buffer ping-pong. `from_scene(...)` resets from the scene's authored
-initial state and reuses supplied contacts by default; pass
-`collide_each_substep=True` when they must be refreshed. The observation remains
-plain application code.
+state-buffer ping-pong. `from_example(...)` wraps the example through
+`from_scene(...)`, which resets from the scene's authored initial state and
+reuses supplied contacts by default; pass `collide_each_substep=True` when they
+must be refreshed. The observation remains plain application code.
 
 Inputs that must be reapplied after Newton clears forces can use
 `before_substep`:
