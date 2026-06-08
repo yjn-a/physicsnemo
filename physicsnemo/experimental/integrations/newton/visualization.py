@@ -162,11 +162,9 @@ def headless_viewer(width: int, height: int, *, vsync: bool = False) -> Any:
     The viewer's compute device is selected by Warp/the model device (e.g.
     ``--newton-device cuda``), not by this function.
     """
-    import newton.viewer
+    viewer_module = importlib.import_module("newton.viewer")
 
-    return newton.viewer.ViewerGL(
-        width=width, height=height, headless=True, vsync=vsync
-    )
+    return viewer_module.ViewerGL(width=width, height=height, headless=True, vsync=vsync)
 
 
 def capture_frame(viewer: Any) -> "PILImage":
