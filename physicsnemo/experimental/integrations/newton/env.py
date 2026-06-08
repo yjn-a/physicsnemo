@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import warnings
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -54,7 +55,8 @@ class NewtonEnv:
 
     The environment owns its own state buffers (allocated from ``model.state``),
     so the underlying scene's own trajectory list is left untouched. Build one
-    with :meth:`from_scene` (an existing Newton example object) or
+    with :meth:`from_example` (the shortest path; wraps a ``newton.examples``
+    Example class), :meth:`from_scene` (an existing Newton scene object), or
     :meth:`from_model` (a bare Newton model)."""
 
     def __init__(
@@ -119,9 +121,12 @@ class NewtonEnv:
         The scene supplies the model, solver, initial state, controls, contacts,
         and timing. Passing ``substeps`` preserves the scene's frame duration by
         adjusting the substep ``dt`` unless ``dt`` is also provided explicitly.
-        Existing contacts are reused by default; pass
-        ``collide_each_substep=True`` when they must be refreshed as the scene
-        advances.
+        Overriding ``substeps`` without ``dt`` requires the scene to expose a
+        frame duration to rescale; otherwise pass ``dt`` explicitly.
+        When a collision pipeline is available, contacts are refreshed before
+        every solver substep by default. Pass ``collide_each_substep=False`` only
+        for scenes whose authored contacts are intentionally valid for the whole
+        rollout, such as collisions against a fixed plane.
 
         Args:
             scene: Newton example or scene exposing ``model`` and ``solver``.
@@ -134,14 +139,15 @@ class NewtonEnv:
             clear_forces: Clear transient state forces before every substep.
             collide_on_reset: Refresh contacts after every reset.
             collide_each_substep: Refresh contacts before every solver substep.
-                This is inferred from the scene when omitted.
+                Defaults to true when the scene exposes a collision pipeline.
             step_model: Optional learned replacement or corrector for the solver.
             step_mode: ``"replace"`` to skip the solver or ``"correct"`` to run
                 the learned model after it.
         """
 
         timing = _scene_timing(scene)
-        original_frame_dt = float(timing.get("dt", 1.0 / 60.0)) * int(
+        had_dt = "dt" in timing
+        original_frame_dt = float(timing.get("dt", 0.0)) * int(
             timing.get("substeps", 1)
         )
         if dt is not None:
@@ -149,14 +155,17 @@ class NewtonEnv:
         if substeps is not None:
             timing["substeps"] = substeps
             if dt is None:
+                if not had_dt:
+                    raise ValueError(
+                        "cannot override substeps: scene exposes no frame timing "
+                        "to rescale; pass dt explicitly"
+                    )
                 timing["dt"] = original_frame_dt / substeps
         if horizon is not None:
             timing["horizon"] = horizon
         components = _components_from_scene(scene)
         if collide_each_substep is None:
-            collide_each_substep = (
-                components.pipeline is not None and components.contacts is None
-            )
+            collide_each_substep = components.pipeline is not None
         return cls(
             components,
             observe=observe,
@@ -200,8 +209,9 @@ class NewtonEnv:
             observe: Function mapping a Newton state to a Torch observation.
             device: Device on which Newton builds the example. An active
                 distributed run uses its rank-local device when omitted.
-            substeps: Optional solver substeps per frame.
-            horizon: Optional default frame count for :meth:`rollout`.
+            substeps: Optional solver substeps per environment step.
+            horizon: Optional default number of environment steps for
+                :meth:`rollout`.
             verbose: Forwarded to the Newton example arguments.
             args: Optional pre-built Newton example argument namespace.
             arg_overrides: Argument values applied before construction.
@@ -209,7 +219,8 @@ class NewtonEnv:
             clear_forces: Clear transient state forces before each substep.
             collide_on_reset: Refresh contacts immediately after reset.
             collide_each_substep: Whether to refresh contacts before every
-                solver substep. Inferred from the example when omitted.
+                solver substep. Defaults to true when the example exposes a
+                collision pipeline.
             step_model: Optional learned step called instead of or after the
                 Newton solver.
             step_mode: ``"replace"`` to skip the solver or ``"correct"`` to run
@@ -267,6 +278,34 @@ class NewtonEnv:
         when the model has shapes. Pass ``collisions=False`` for a contact-free
         model, a solver such as MuJoCo that owns collision detection, or a
         learned replacement that does not consume contacts.
+
+        Args:
+            model: A finalized Newton ``Model`` to simulate.
+            observe: Function mapping a Newton state to a Torch observation.
+            solver: Newton solver to step the model. Defaults to
+                ``SolverSemiImplicit`` when omitted.
+            pipeline: Explicit Newton collision pipeline. Mutually exclusive with
+                ``collision_options``; both are rejected when ``collisions=False``.
+            control: Optional control template copied into each episode's control.
+            contacts: Optional authored contact buffer used when no pipeline
+                refreshes contacts.
+            collisions: Build an automatic collision pipeline when the model has
+                shapes. Pass ``False`` for contact-free or solver-owned collision.
+            collision_options: Keyword arguments forwarded to the automatic
+                ``CollisionPipeline``. Must not include ``requires_grad`` (set it
+                at the env level instead).
+            dt: Duration of one solver substep, in seconds.
+            substeps: Solver substeps per environment step.
+            horizon: Optional default number of environment steps for
+                :meth:`rollout`.
+            requires_grad: Allocate state buffers with Warp gradients.
+            clear_forces: Clear transient state forces before every substep.
+            collide_on_reset: Refresh contacts after every reset.
+            collide_each_substep: Refresh contacts before every solver substep.
+                Defaults to true when a collision pipeline is present.
+            step_model: Optional learned replacement or corrector for the solver.
+            step_mode: ``"replace"`` to skip the solver or ``"correct"`` to run
+                the learned model after it.
         """
 
         if not isinstance(collisions, bool):
@@ -279,6 +318,11 @@ class NewtonEnv:
             raise ValueError(
                 "collision_options configure an automatic pipeline and cannot be "
                 "combined with an explicit pipeline"
+            )
+        if collision_options and "requires_grad" in collision_options:
+            raise ValueError(
+                "requires_grad is env-level config and must not be set inside "
+                "collision_options; pass requires_grad= to the factory instead"
             )
         if (
             collisions
@@ -339,6 +383,9 @@ class NewtonEnv:
         """Allocate fresh state/control buffers, assign any ``field=value`` initial
         conditions (e.g. ``reset(particle_qd=v0)``), and return the observation."""
 
+        # Optional per-episode hook: a step model may define ``reset()`` to flush
+        # any internal causal history/state (e.g. the NeRD context window). It is
+        # duck-typed because it is not part of the NewtonStepModel protocol.
         reset_step_model = getattr(self.step_model, "reset", None)
         if callable(reset_step_model):
             reset_step_model()
@@ -359,6 +406,25 @@ class NewtonEnv:
                 _assign_value(getattr(self.state, name), value)
             if self.collide_on_reset:
                 self._collide(self.state)
+            elif (
+                self.components.pipeline is not None
+                and not self.collide_each_substep
+                and self.contacts is None
+            ):
+                # Collision-capable scene with neither authored contacts nor any
+                # contact refresh: the solver would silently receive
+                # ``contacts=None``. Warn rather than collide implicitly so the
+                # caller decides between ``collide_on_reset``/``collide_each_substep``
+                # and intentional contact-free dynamics.
+                warnings.warn(
+                    "NewtonEnv has a collision pipeline but no contacts: "
+                    "collide_on_reset and collide_each_substep are both False and "
+                    "the scene authored no contacts, so the solver will receive "
+                    "contacts=None. Enable collide_on_reset/collide_each_substep, "
+                    "call collide(), or author contacts if contact-free dynamics "
+                    "are not intended.",
+                    stacklevel=2,
+                )
         return self.observe()
 
     def observe(self, state: Any | None = None) -> torch.Tensor:
@@ -371,7 +437,8 @@ class NewtonEnv:
         return self._observe(self.state if state is None else state)
 
     def collide(self, state: Any | None = None) -> None:
-        """Update contacts for ``state`` (defaults to the current state)."""
+        """Refresh contacts for ``state`` (defaults to the current state);
+        a no-op when the environment has no collision pipeline."""
         if state is None:
             if self.state is None:
                 self.reset()
@@ -387,13 +454,16 @@ class NewtonEnv:
         include_initial: bool = True,
         before_substep: BeforeSubstep | None = None,
     ) -> NewtonRollout:
-        """Advance frames and stack observations into ``(time, *observation_shape)``.
+        """Advance steps and stack observations into ``(time, *observation_shape)``.
 
         When ``steps`` is omitted, the environment's ``horizon`` is used.
         With ``keep_states=True`` a distinct Newton state is allocated for every
         solver substep so the whole trajectory stays on a Warp tape for adjoints;
         otherwise two buffers are ping-ponged. Returned observations are stable
-        snapshots; :meth:`observe` and :meth:`step` still return live views."""
+        snapshots; :meth:`observe` and :meth:`step` still return live views. In
+        the two-buffer (``keep_states=False``) path the returned ``final_state``
+        aliases an env buffer that the next :meth:`step`/:meth:`rollout`
+        overwrites; clone or read its fields before continuing to step."""
 
         if steps is None:
             if self.horizon is None:
@@ -408,7 +478,7 @@ class NewtonEnv:
         if keep_states:
             return self._rollout_keep_states(steps, include_initial, before_substep)
         # Observations commonly alias the two ping-pong state buffers. Snapshot
-        # each frame before either buffer is reused.
+        # each step before either buffer is reused.
         observations = [self.observe().clone()] if include_initial else []
         observations.extend(
             self.step(before_substep=before_substep).clone() for _ in range(steps)
@@ -419,12 +489,12 @@ class NewtonEnv:
         )
 
     def step(self, *, before_substep: BeforeSubstep | None = None) -> torch.Tensor:
-        """Advance one frame and return its observation.
+        """Advance one step and return its observation.
 
         ``before_substep`` runs after force clearing and before collision/solver
         execution on every substep. It is the application hook for controls,
         targets, or state forces that must be reapplied after
-        :meth:`newton.State.clear_forces`.
+        ``newton.State.clear_forces``.
         """
         if self.state is None:
             self.reset()
@@ -451,7 +521,7 @@ class NewtonEnv:
         _copy_newton_object(history[0], self.state)
         observations = [self.observe(history[0])] if include_initial else []
         index = 0
-        for _frame in range(steps):
+        for _step in range(steps):
             for substep in range(self.substeps):
                 self._step_once(
                     history[index],

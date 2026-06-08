@@ -119,8 +119,9 @@ Coupling the GPU-native [Newton](https://github.com/newton-physics/newton) physi
 |Use case|Method|
 | --- | --- |
 |[Differentiable-simulation surrogate (ball)](./newton/diffsim/)|Gradient-matched BPTT surrogate through a differentiable solver|
+|[Offline articulated gripper co-design](./newton/gripper/)|PointNet surrogate plus grouped-gradient co-design of a two-finger gripper's geometry (segment shape, curvature, pads)|
 |[MPM nozzle inverse design](./newton/nozzle/)|Simulator-as-oracle active learning|
-|[Newton NeRD learned dynamics](./newton/nerd/)|One generic learned-step workflow for Cartpole and contact-rich RJ45 cable dynamics|
+|[Newton NeRD (Neural Robot Dynamics) learned dynamics](./newton/nerd/)|One generic learned-step workflow for Cartpole and contact-rich RJ45 cable dynamics|
 
 ## Additional examples
 

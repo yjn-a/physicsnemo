@@ -24,8 +24,8 @@ Newton.
 
 The surrogate network is not special to this module. The per-step model is any
 PhysicsNeMo model (or ``torch.nn.Module``) wrapped as a residual step by
-:class:`ResidualDynamics`. The default reuses
-:class:`physicsnemo.models.mlp.FullyConnected` rather than reimplementing an MLP,
+``ResidualDynamics``. The default reuses
+``physicsnemo.models.mlp.FullyConnected`` rather than reimplementing an MLP,
 and a caller can pass any other model with the same input/output width.
 """
 
@@ -94,6 +94,11 @@ class TeacherBatch:
         Requests larger than the batch are clamped to its length. ``n`` must be
         positive so a misspelled or zero sample count cannot silently optimize a
         different task.
+
+        The returned tensors are slice views that share storage with this batch,
+        so callers should reassign attributes (as the examples do) rather than
+        mutate the returned tensors in place; ``.clone()`` the slices if
+        independent ownership is required.
         """
         n = int(n)
         if n <= 0:
@@ -186,92 +191,125 @@ def _filter_finite(batch: TeacherBatch) -> TeacherBatch:
 
 @dataclass
 class _ResidualMeta(ModelMetaData):
-    jit: bool = True
-    cuda_graphs: bool = True
-    amp: bool = True
-    auto_grad: bool = True
+    # Capability flags inherit the conservative ``ModelMetaData`` False defaults.
+    # ``ResidualDynamics`` copies them from the wrapped core's meta when that core
+    # is itself a PhysicsNeMo Module, so the wrapper never claims more capability
+    # (jit/cuda_graphs/amp/auto_grad) than the core it adapts.
+    pass
+
+
+def _residual_meta(core: nn.Module) -> _ResidualMeta:
+    """Mirror the wrapped core's capability flags onto the residual wrapper.
+
+    A core may be a graph network or transformer that deliberately disables jit,
+    CUDA-graph capture, or AMP; copying its meta keeps StaticCapture/jit tooling
+    accurate. Cores that are not PhysicsNeMo Modules expose no meta, so the
+    conservative False defaults apply.
+    """
+
+    core_meta = getattr(core, "meta", None)
+    if not isinstance(core_meta, ModelMetaData):
+        return _ResidualMeta()
+    return _ResidualMeta(
+        jit=core_meta.jit,
+        cuda_graphs=core_meta.cuda_graphs,
+        amp=core_meta.amp,
+        amp_cpu=core_meta.amp_cpu,
+        amp_gpu=core_meta.amp_gpu,
+        auto_grad=core_meta.auto_grad,
+    )
 
 
 class ResidualDynamics(Module):
     """Adapt any vector-to-vector model into a residual per-step dynamics map.
 
-    The surrogate's per-step contract is ``f(state, cond) -> next_state``. This
-    wrapper supplies the integration glue (concatenate the conditioning, add the
+    The surrogate's per-step contract is ``f(state, inputs) -> next_state``. This
+    wrapper supplies the integration glue (concatenate the inputs, add the
     residual) around a ``core`` network that does the actual regression:
 
-        ``next_state = state + core([state, cond])``
+        ``next_state = state + core([state, inputs])``
 
-    ``core`` maps a width-``state_dim + cond_dim`` input to a width-``state_dim``
-    update, and can be any PhysicsNeMo model or :class:`torch.nn.Module` with
-    that signature (for example :class:`physicsnemo.models.mlp.FullyConnected`,
+    ``core`` maps a width-``state_dim + input_dim`` input to a width-``state_dim``
+    update, and can be any PhysicsNeMo model or ``torch.nn.Module`` with
+    that signature (for example ``physicsnemo.models.mlp.FullyConnected``,
     a graph network, or a transformer). The surrogate is therefore not tied to a
     single architecture, and there is no bespoke MLP to maintain here. Use
     :meth:`mlp` for the default fully-connected core."""
 
-    def __init__(self, core: nn.Module, *, state_dim: int, cond_dim: int = 0) -> None:
-        super().__init__(meta=_ResidualMeta())
+    def __init__(self, core: nn.Module, *, state_dim: int, input_dim: int = 0) -> None:
+        super().__init__(meta=_residual_meta(core))
         self.core = core
-        self.state_dim, self.cond_dim = int(state_dim), int(cond_dim)
-        if self.state_dim <= 0 or self.cond_dim < 0:
-            raise ValueError("state_dim must be positive and cond_dim non-negative")
+        self.state_dim, self.input_dim = int(state_dim), int(input_dim)
+        if self.state_dim <= 0 or self.input_dim < 0:
+            raise ValueError("state_dim must be positive and input_dim non-negative")
 
     @classmethod
     def mlp(
-        cls, state_dim: int, cond_dim: int = 0, *, hidden_dim: int = 128, depth: int = 3
+        cls,
+        state_dim: int,
+        input_dim: int = 0,
+        *,
+        hidden_dim: int = 128,
+        depth: int = 3,
     ) -> ResidualDynamics:
         """Default surrogate: a residual step around a PhysicsNeMo
-        :class:`~physicsnemo.models.mlp.FullyConnected` MLP."""
+        ``physicsnemo.models.mlp.FullyConnected`` MLP."""
         from physicsnemo.models.mlp import FullyConnected
 
         core = FullyConnected(
-            in_features=state_dim + cond_dim,
+            in_features=state_dim + input_dim,
             out_features=state_dim,
             layer_size=hidden_dim,
             num_layers=max(1, depth),
             activation_fn="silu",
         )
-        return cls(core, state_dim=state_dim, cond_dim=cond_dim)
+        return cls(core, state_dim=state_dim, input_dim=input_dim)
 
     def forward(
-        self, state: torch.Tensor, cond: torch.Tensor | None = None
+        self, state: torch.Tensor, inputs: torch.Tensor | None = None
     ) -> torch.Tensor:
-        if state.shape[-1] != self.state_dim:
+        # Data-dependent shape checks are skipped under torch.compile (MOD-005);
+        # the input_dim/None config branches below are resolved at trace time.
+        if not torch.compiler.is_compiling() and state.shape[-1] != self.state_dim:
             raise ValueError(
                 f"state must have final dimension {self.state_dim}, "
                 f"got {state.shape[-1]}"
             )
-        if self.cond_dim == 0:
-            if cond is not None and cond.shape[-1] != 0:
-                raise ValueError("this model was created with cond_dim=0")
-            cond = state.new_empty((*state.shape[:-1], 0))
-        elif cond is None:
+        if self.input_dim == 0:
+            if inputs is not None and inputs.shape[-1] != 0:
+                raise ValueError("this model was created with input_dim=0")
+            inputs = state.new_empty((*state.shape[:-1], 0))
+        elif inputs is None:
             raise ValueError(
-                f"conditioning with final dimension {self.cond_dim} is required"
+                f"inputs with final dimension {self.input_dim} is required"
             )
-        elif cond.shape != (*state.shape[:-1], self.cond_dim):
+        elif not torch.compiler.is_compiling() and inputs.shape != (
+            *state.shape[:-1],
+            self.input_dim,
+        ):
             raise ValueError(
-                "conditioning must match the state batch dimensions and have "
-                f"final dimension {self.cond_dim}; got {tuple(cond.shape)}"
+                "inputs must match the state batch dimensions and have "
+                f"final dimension {self.input_dim}; got {tuple(inputs.shape)}"
             )
-        return state + self.core(torch.cat((state, cond), dim=-1))
+        return state + self.core(torch.cat((state, inputs), dim=-1))
 
 
 @dataclass(frozen=True)
 class _RolloutStats:
-    """Standardization statistics for surrogate state and conditioning tensors."""
+    """Standardization statistics for surrogate state and input tensors."""
 
     state_mean: torch.Tensor
     state_std: torch.Tensor
-    cond_mean: torch.Tensor
-    cond_std: torch.Tensor
+    input_mean: torch.Tensor
+    input_std: torch.Tensor
 
     def to(self, device: torch.device | str) -> _RolloutStats:
         """Move all standardization statistics to ``device``."""
         return _RolloutStats(
             self.state_mean.to(device),
             self.state_std.to(device),
-            self.cond_mean.to(device),
-            self.cond_std.to(device),
+            self.input_mean.to(device),
+            self.input_std.to(device),
         )
 
 
@@ -289,21 +327,23 @@ def _standardize(
 def _rollout_model(
     model: nn.Module,
     initial: torch.Tensor,
-    cond: torch.Tensor,
+    inputs: torch.Tensor,
     stats: _RolloutStats,
     horizon: int,
     tbptt_window: int = 0,
 ) -> torch.Tensor:
-    """Roll a per-step dynamics model ``f(state, cond) -> next_state`` forward in
+    """Roll a per-step dynamics model ``f(state, inputs) -> next_state`` forward in
     normalized space; return denormalized states."""
 
     state = (initial - stats.state_mean[:, 0, :]) / stats.state_std[:, 0, :]
     states = [state]
-    fixed_cond = cond.shape[1] == 1
+    fixed_inputs = inputs.shape[1] == 1
     for step in range(horizon):
-        cond_step = cond[:, 0, :] if fixed_cond else cond[:, step, :]
-        cond_norm = (cond_step - stats.cond_mean[:, 0, :]) / stats.cond_std[:, 0, :]
-        state = model(state, cond_norm)
+        inputs_step = inputs[:, 0, :] if fixed_inputs else inputs[:, step, :]
+        inputs_norm = (inputs_step - stats.input_mean[:, 0, :]) / stats.input_std[
+            :, 0, :
+        ]
+        state = model(state, inputs_norm)
         states.append(state)
         if 0 < tbptt_window and (step + 1) % tbptt_window == 0 and step + 1 < horizon:
             state = state.detach()
@@ -313,7 +353,14 @@ def _rollout_model(
 def _gradient_alignment_loss(
     pred_grad: torch.Tensor, target_grad: torch.Tensor, *, norm_weight: float = 0.05
 ) -> torch.Tensor:
-    """Cosine + magnitude match between surrogate and Newton-teacher gradients."""
+    """Cosine + magnitude match between surrogate and Newton-teacher gradients.
+
+    The loss is ``cosine_term + norm_weight * magnitude_term``. ``cosine_term``
+    aligns the gradient *directions* (the property the surrogate optimizer relies
+    on), and the scale-normalized magnitude term keeps their lengths comparable.
+    ``norm_weight`` is fixed at a small 0.05 so direction dominates; the magnitude
+    term only damps gross scale mismatch and is deliberately not a tunable knob to
+    keep the public ``fit`` surface small."""
 
     pred = pred_grad.reshape(pred_grad.shape[0], -1)
     target = target_grad.reshape(target_grad.shape[0], -1)
@@ -324,20 +371,32 @@ def _gradient_alignment_loss(
 
 class BPTTSurrogate:
     """Trains a residual surrogate to match a Newton teacher's states and
-    gradients, then optimizes a design through the surrogate.
+    gradients, then optimizes parameters through the surrogate.
 
     Args:
         state_dim: Surrogate state dimension (the observation size).
         param_dim: Dimension of the optimized parameters.
-        cond_dim: Per-step conditioning dimension (0 if none).
-        to_inputs: ``(params, batch) -> (initial_state[B, state_dim], cond[B, t, cond_dim])``.
+        to_inputs: ``(params, batch) -> (initial_state[B, state_dim], inputs[B, t, input_dim])``.
         task_loss: ``(predicted_states[B, T+1, state_dim], params, batch) ->
             per-sample loss[B]``.
-        model: The per-step dynamics model ``f(state[B, state_dim], cond[B, cond_dim])
+        input_dim: Per-step input feature dimension (0 if none).
+        model: The per-step dynamics model ``f(state[B, state_dim], inputs[B, input_dim])
             -> next_state[B, state_dim]``. Defaults to :meth:`ResidualDynamics.mlp`,
             a residual step around a PhysicsNeMo ``FullyConnected``. Pass any other
             PhysicsNeMo model wrapped in :class:`ResidualDynamics` to swap the
             architecture; ``hidden_dim`` and ``depth`` configure the default only.
+        grad_weight: Weight on the adjoint/gradient-alignment term of the training
+            loss (see :meth:`fit`). Higher values trade trajectory fidelity for
+            fidelity of the surrogate's gradient to the Newton teacher's adjoint,
+            which is what the downstream optimization actually consumes.
+
+    Training loss (see :meth:`fit`) is a weighted sum of three terms:
+    ``state_loss + task_weight * task_loss + grad_weight * grad_loss``. The
+    trajectory-reconstruction ``state_loss`` (normalized-space Smooth-L1) carries
+    an implicit weight of 1.0; ``task_weight`` weights the scaled task objective;
+    and ``grad_weight`` weights adjoint alignment. Raising ``grad_weight`` (or
+    lowering ``task_weight``) biases the fit toward matching gradients over
+    matching states, and vice versa.
     """
 
     def __init__(
@@ -345,9 +404,9 @@ class BPTTSurrogate:
         *,
         state_dim: int,
         param_dim: int,
-        cond_dim: int = 0,
         to_inputs: ToInputs,
         task_loss: TaskLoss,
+        input_dim: int = 0,
         model: nn.Module | None = None,
         hidden_dim: int = 128,
         depth: int = 3,
@@ -359,15 +418,15 @@ class BPTTSurrogate:
         self.task_loss = task_loss
         self.state_dim = int(state_dim)
         self.param_dim = int(param_dim)
-        self.cond_dim = int(cond_dim)
+        self.input_dim = int(input_dim)
         self.grad_weight = float(grad_weight)
-        if self.state_dim <= 0 or self.param_dim <= 0 or self.cond_dim < 0:
-            raise ValueError("state_dim and param_dim must be positive; cond_dim >= 0")
+        if self.state_dim <= 0 or self.param_dim <= 0 or self.input_dim < 0:
+            raise ValueError("state_dim and param_dim must be positive; input_dim >= 0")
         if self.grad_weight < 0.0:
             raise ValueError("grad_weight must be non-negative")
         if model is None:
             model = ResidualDynamics.mlp(
-                state_dim, cond_dim, hidden_dim=hidden_dim, depth=depth
+                state_dim, input_dim, hidden_dim=hidden_dim, depth=depth
             )
         self.model = model.to(self.device)
         self.stats: _RolloutStats | None = None
@@ -388,7 +447,23 @@ class BPTTSurrogate:
         grad_clip: float = 10.0,
         tbptt_window: int = 0,
     ) -> dict[str, float]:
-        """Train on a teacher batch. Returns training/diagnostic metrics."""
+        """Train on a teacher batch. Returns training/diagnostic metrics.
+
+        The minimized loss is
+        ``state_loss + task_weight * scaled_task.mean() + grad_weight * grad_loss``
+        (``grad_weight`` is set on the surrogate; see the class docstring):
+
+        - ``state_loss``: normalized-space Smooth-L1 trajectory reconstruction,
+          implicit weight 1.0.
+        - ``task_weight``: weight on the scaled task objective (the per-sample
+          ``task_loss`` divided by an auto-computed scale). Defaults small so the
+          objective nudges rather than dominates the fit.
+        - ``grad_weight``: weight on adjoint/gradient alignment (see
+          ``_gradient_alignment_loss``); raise it to favor matching the
+          teacher's gradients over its states.
+
+        ``tbptt_window`` truncates backprop-through-time every ``window`` steps
+        (0 disables truncation)."""
 
         batch = batch.to(self.device)
         if batch.states.shape[0] == 0:
@@ -435,9 +510,9 @@ class BPTTSurrogate:
         self.param_mean = params.mean(0, keepdim=True)
         self.param_std = params.std(0, keepdim=True, unbiased=False).clamp_min(1.0e-6)
         with torch.no_grad():
-            _, cond = self._inputs(params, batch)
+            _, inputs = self._inputs(params, batch)
             self.stats = _RolloutStats(
-                *_standardize(states), *_cond_stats(cond, self.horizon)
+                *_standardize(states), *_input_stats(inputs, self.horizon)
             )
         state_mean, state_std = self.stats.state_mean, self.stats.state_std
 
@@ -448,9 +523,9 @@ class BPTTSurrogate:
         self.history = []
         for epoch in range(epochs):
             p = params.detach().clone().requires_grad_(True)
-            initial, cond = self._inputs(p, batch)
+            initial, inputs = self._inputs(p, batch)
             pred = _rollout_model(
-                self.model, initial, cond, self.stats, self.horizon, tbptt_window
+                self.model, initial, inputs, self.stats, self.horizon, tbptt_window
             )
             state_loss = F.smooth_l1_loss(
                 (pred - state_mean) / state_std, (states - state_mean) / state_std
@@ -472,7 +547,7 @@ class BPTTSurrogate:
             opt.step()
             self.history.append(
                 {
-                    "epoch": epoch,
+                    "epoch": float(epoch),
                     "loss": loss_value,
                     "state_loss": float(state_loss.detach()),
                     "grad_loss": float(grad_loss.detach()),
@@ -496,7 +571,13 @@ class BPTTSurrogate:
 
     def evaluate(self, batch: TeacherBatch) -> dict[str, float]:
         """Held-out rollout RMSE, gradient (adjoint) cosine vs the Newton teacher,
-        and how much cheaper one surrogate gradient is than the Newton tape gradient."""
+        and ``gradient_eval_throughput_ratio``: per-sample teacher
+        sample-generation time
+        (the full ``sample_fn`` cost, including its forward rollout and adjoint)
+        divided by the amortized per-sample cost of one batched surrogate
+        forward-plus-gradient evaluation. This is a throughput comparison, not
+        single-sample latency, and an end-to-end stand-in rather than a
+        teacher-adjoint-only comparison because ``sample_fn`` is opaque."""
 
         self._require_fitted()
         batch = batch.to(self.device)
@@ -505,7 +586,11 @@ class BPTTSurrogate:
         teacher_ms = float(batch.metadata.get("teacher_ms_per_sample", 0.0))
         surrogate_ms = diagnostics.get("surrogate_grad_ms", 0.0)
         if teacher_ms > 0.0 and surrogate_ms > 0.0:
-            diagnostics["gradient_eval_speedup"] = teacher_ms / surrogate_ms
+            ratio = teacher_ms / surrogate_ms
+            diagnostics["gradient_eval_throughput_ratio"] = ratio
+            # Backward-compatible alias. The denominator has always been an
+            # amortized per-sample cost from a batched surrogate evaluation.
+            diagnostics["gradient_eval_speedup"] = ratio
         return diagnostics
 
     def rollout(self, parameters: Any, batch: TeacherBatch) -> torch.Tensor:
@@ -521,8 +606,8 @@ class BPTTSurrogate:
                 "parameters row count must match the number of batch samples"
             )
         self.model.eval()
-        initial, cond = self._inputs(parameters, batch)
-        return _rollout_model(self.model, initial, cond, stats, self.horizon)
+        initial, inputs = self._inputs(parameters, batch)
+        return _rollout_model(self.model, initial, inputs, stats, self.horizon)
 
     def optimize(
         self,
@@ -538,7 +623,7 @@ class BPTTSurrogate:
         """Optimize parameters through the frozen surrogate (no simulator in the loop).
 
         Args:
-            batch: Tasks and conditioning used by ``to_inputs`` and ``task_loss``.
+            batch: Tasks and inputs used by ``to_inputs`` and ``task_loss``.
             samples: Number of leading tasks from ``batch`` to optimize. Ignored
                 when ``initial_params`` is provided.
             initial_params: Optional initial parameters with shape
@@ -580,8 +665,8 @@ class BPTTSurrogate:
 
         def objective() -> tuple[torch.Tensor, torch.Tensor]:
             p = mean + z * std
-            initial, cond = self._inputs(p, batch)
-            pred = _rollout_model(self.model, initial, cond, stats, self.horizon)
+            initial, inputs = self._inputs(p, batch)
+            pred = _rollout_model(self.model, initial, inputs, stats, self.horizon)
             tasks = self._task_losses(pred, p, batch)
             regularization = (z * z).reshape(z.shape[0], -1).mean(-1)
             return (
@@ -595,8 +680,8 @@ class BPTTSurrogate:
         self._sync()
         start = time.perf_counter()
         obj, task = objective()
-        # Select the best design by the (surrogate-predicted) task loss; the L2 term
-        # only steers the search and should not pick the reported point.
+        # Select the best parameters by the (surrogate-predicted) task loss; the
+        # L2 term only steers the search and should not pick the reported point.
         initial_params = params_of()
         initial_tasks = task.detach().cpu().numpy().astype(np.float32)
         best_tasks, best_params = initial_tasks.copy(), initial_params.copy()
@@ -609,8 +694,9 @@ class BPTTSurrogate:
             }
         ]
         for step in range(1, steps + 1):
-            obj, _ = objective()
-            opt.zero_grad(set_to_none=True)
+            # ``obj`` here is the live-graph objective from before the loop on the
+            # first step, then the post-step objective carried over from the
+            # previous iteration -- one rollout per step rather than two.
             z.grad = torch.autograd.grad(obj, z)[0]
             opt.step()
             with torch.no_grad():
@@ -649,6 +735,7 @@ class BPTTSurrogate:
         batch: TeacherBatch,
         *,
         starts: int = 32,
+        initial_params: Any | None = None,
         steps: int = 8,
         lr: float = 5.0e-2,
         reg: float = 1.0e-2,
@@ -657,15 +744,22 @@ class BPTTSurrogate:
     ) -> dict[str, Any]:
         """Optimize one conditioned task from many cheap surrogate starts.
 
-        A scrambled Sobol sequence draws diverse normalized parameters from the
-        learned design distribution. All starts are optimized together in one
+        By default, a scrambled Sobol sequence draws diverse normalized
+        parameters from the learned design distribution. Callers with a
+        problem-specific feasible distribution may instead supply every start
+        through ``initial_params``. All starts are optimized together in one
         batched surrogate call, and the lowest surrogate-predicted task loss is
         returned as ``best_params``. No Newton solver rollout is used.
 
         Args:
-            batch: A single task and its conditioning.
+            batch: A single task and its inputs.
             starts: Number of candidate starts. The task's supplied parameters
-                are always retained as the first start.
+                are retained as the first start when ``initial_params`` is not
+                supplied. Must match the leading dimension of
+                ``initial_params`` when it is supplied.
+            initial_params: Optional problem-specific candidate starts with shape
+                ``(starts, param_dim)``. Supplying these bypasses the default
+                Sobol sampling from the learned design distribution.
             steps: Number of surrogate-gradient optimizer steps per candidate.
             lr: Adam learning rate.
             reg: Weight of the normalized-parameter L2 regularizer.
@@ -692,13 +786,25 @@ class BPTTSurrogate:
             raise ValueError("optimize_multistart expects a batch containing one task")
 
         mean, std = mean.cpu(), std.cpu()
-        engine = torch.quasirandom.SobolEngine(
-            dimension=self.param_dim, scramble=True, seed=int(seed)
-        )
-        unit = engine.draw(starts).clamp_(1.0e-6, 1.0 - 1.0e-6)
-        z = (torch.erfinv(2.0 * unit - 1.0) * np.sqrt(2.0)).clamp_(-z_clip, z_clip)
-        z[0] = (batch.parameters[0].cpu() - mean[0]) / std[0]
-        candidate_initial_params = mean + z * std
+        if initial_params is None:
+            engine = torch.quasirandom.SobolEngine(
+                dimension=self.param_dim, scramble=True, seed=int(seed)
+            )
+            unit = engine.draw(starts).clamp_(1.0e-6, 1.0 - 1.0e-6)
+            z = (torch.erfinv(2.0 * unit - 1.0) * np.sqrt(2.0)).clamp_(-z_clip, z_clip)
+            z[0] = (batch.parameters[0].cpu() - mean[0]) / std[0]
+            candidate_initial_params = mean + z * std
+        else:
+            candidate_initial_params = torch.as_tensor(
+                initial_params, dtype=torch.float32
+            ).reshape(-1, self.param_dim)
+            if candidate_initial_params.shape[0] != starts:
+                raise ValueError(
+                    "initial_params must contain exactly "
+                    f"{starts} starts, got {candidate_initial_params.shape[0]}"
+                )
+            if not bool(torch.isfinite(candidate_initial_params).all()):
+                raise ValueError("initial_params must contain only finite values")
 
         candidates = self.optimize(
             batch.repeat(starts),
@@ -709,7 +815,16 @@ class BPTTSurrogate:
             z_clip=z_clip,
         )
         candidate_losses = np.asarray(candidates["best_task_losses"])
-        best_index = int(np.argmin(candidate_losses))
+        # A diverging out-of-distribution start can yield a non-finite surrogate
+        # task loss; np.argmin would then select that NaN/inf as the "best".
+        # Mask non-finite candidates so only finite losses can win, and fail
+        # loudly if none are finite.
+        finite = np.isfinite(candidate_losses)
+        if not finite.any():
+            raise RuntimeError(
+                "all multistart candidates produced non-finite task losses"
+            )
+        best_index = int(np.nanargmin(np.where(finite, candidate_losses, np.inf)))
         history = [
             {
                 **record,
@@ -755,6 +870,54 @@ class BPTTSurrogate:
             "newton_improved": optimized < initial,
         }
 
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize the fitted surrogate for checkpointing.
+
+        The wrapped ``self.model`` is an ``nn.Module``, but the fitted
+        normalization/scaling state (``stats``, ``param_mean``/``param_std``,
+        ``task_scale``, ``horizon``) lives outside it, so saving only
+        ``self.model.state_dict()`` would silently drop the statistics needed for
+        correct rollouts and optimization. This bundles both. Restore with
+        :meth:`load_state_dict` into a ``BPTTSurrogate`` constructed with the same
+        dimensions, model architecture, and callbacks (the ``to_inputs`` and
+        ``task_loss`` callbacks are not serialized)."""
+
+        self._require_fitted()
+        return {
+            "model": self.model.state_dict(),
+            "stats": {
+                "state_mean": self.stats.state_mean,
+                "state_std": self.stats.state_std,
+                "input_mean": self.stats.input_mean,
+                "input_std": self.stats.input_std,
+            },
+            "param_mean": self.param_mean,
+            "param_std": self.param_std,
+            "task_scale": float(self.task_scale),
+            "horizon": int(self.horizon),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore a surrogate saved by :meth:`state_dict`.
+
+        Load into a ``BPTTSurrogate`` built with the same ``state_dim``,
+        ``param_dim``, ``input_dim``, model architecture, and callbacks used when
+        the checkpoint was produced."""
+
+        self.model.load_state_dict(state["model"])
+        self.model = self.model.to(self.device)
+        stats = state["stats"]
+        self.stats = _RolloutStats(
+            stats["state_mean"],
+            stats["state_std"],
+            stats["input_mean"],
+            stats["input_std"],
+        ).to(self.device)
+        self.param_mean = state["param_mean"].to(self.device)
+        self.param_std = state["param_std"].to(self.device)
+        self.task_scale = float(state["task_scale"])
+        self.horizon = int(state["horizon"])
+
     def _diagnostics(self, batch: TeacherBatch) -> dict[str, float]:
         self.model.eval()
         states = batch.states.float()
@@ -762,42 +925,50 @@ class BPTTSurrogate:
         adjoints = batch.adjoints.float()
         horizon = states.shape[1] - 1
         with torch.no_grad():
-            initial, cond = self._inputs(params, batch)
-            pred = _rollout_model(self.model, initial, cond, self.stats, horizon)
+            initial, inputs = self._inputs(params, batch)
+            pred = _rollout_model(self.model, initial, inputs, self.stats, horizon)
             rmse = float(torch.sqrt(torch.mean((pred - states) ** 2)))
-        # Time one batched surrogate gradient -- the cheap stand-in for a Newton tape gradient.
+        # Time one batched surrogate gradient. The per-sample value below is
+        # amortized throughput, not the latency of an isolated sample.
         self._sync()
         start = time.perf_counter()
         p = params.detach().clone().requires_grad_(True)
-        initial, cond = self._inputs(p, batch)
-        pred = _rollout_model(self.model, initial, cond, self.stats, horizon)
+        initial, inputs = self._inputs(p, batch)
+        pred = _rollout_model(self.model, initial, inputs, self.stats, horizon)
         pred_grad = torch.autograd.grad(self._task_losses(pred, p, batch).sum(), p)[0]
         self._sync()
-        grad_ms = 1000.0 * (time.perf_counter() - start) / max(1, states.shape[0])
+        grad_batch_ms = 1000.0 * (time.perf_counter() - start)
+        grad_batch_size = max(1, states.shape[0])
+        grad_ms = grad_batch_ms / grad_batch_size
         cosine = F.cosine_similarity(pred_grad.detach(), adjoints, dim=-1, eps=1.0e-8)
         return {
             "rollout_rmse": rmse,
             "adjoint_cosine_mean": float(cosine.mean()),
             "adjoint_cosine_min": float(cosine.min()),
+            "surrogate_grad_batch_ms": grad_batch_ms,
+            "surrogate_grad_batch_size": int(grad_batch_size),
+            "surrogate_grad_ms_per_sample": grad_ms,
+            # Backward-compatible alias. This has always been the amortized
+            # per-sample value from a batched evaluation.
             "surrogate_grad_ms": grad_ms,
         }
 
     def _inputs(
         self, params: torch.Tensor, batch: TeacherBatch
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Call ``to_inputs`` and normalize it to ``(initial_state, cond)``.
+        """Call ``to_inputs`` and normalize it to ``(initial_state, inputs)``.
 
-        ``to_inputs`` may return just the initial state (no conditioning) or a
-        ``(initial, cond)`` pair with ``cond=None`` -- this fills in an empty
-        per-step conditioning tensor so the no-conditioning case stays clean."""
+        ``to_inputs`` may return just the initial state (no inputs) or a
+        ``(initial, inputs)`` pair with ``inputs=None`` -- this fills in an empty
+        per-step inputs tensor so the no-inputs case stays clean."""
 
         result = self.to_inputs(params, batch)
         if isinstance(result, tuple):
             if len(result) != 2:
-                raise ValueError("to_inputs must return state or (state, conditioning)")
-            initial, cond = result
+                raise ValueError("to_inputs must return state or (state, inputs)")
+            initial, inputs = result
         else:
-            initial, cond = result, None
+            initial, inputs = result, None
         if not isinstance(initial, torch.Tensor):
             raise TypeError("to_inputs must return Torch tensors")
         expected_initial = (params.shape[0], self.state_dim)
@@ -806,26 +977,26 @@ class BPTTSurrogate:
                 f"to_inputs state must have shape {expected_initial}, "
                 f"got {tuple(initial.shape)}"
             )
-        if cond is None:
-            cond = initial.new_empty((initial.shape[0], 1, 0))
-        elif not isinstance(cond, torch.Tensor):
-            raise TypeError("to_inputs conditioning must be a Torch tensor or None")
+        if inputs is None:
+            inputs = initial.new_empty((initial.shape[0], 1, 0))
+        elif not isinstance(inputs, torch.Tensor):
+            raise TypeError("to_inputs inputs must be a Torch tensor or None")
         if (
-            cond.ndim != 3
-            or cond.shape[0] != initial.shape[0]
-            or cond.shape[-1] != self.cond_dim
+            inputs.ndim != 3
+            or inputs.shape[0] != initial.shape[0]
+            or inputs.shape[-1] != self.input_dim
         ):
             raise ValueError(
-                "to_inputs conditioning must have shape "
-                f"[samples, time, {self.cond_dim}], got {tuple(cond.shape)}"
+                "to_inputs inputs must have shape "
+                f"[samples, time, {self.input_dim}], got {tuple(inputs.shape)}"
             )
         expected_time = batch.states.shape[1] - 1
-        if cond.shape[1] not in (1, expected_time):
+        if inputs.shape[1] not in (1, expected_time):
             raise ValueError(
-                "to_inputs conditioning time dimension must be 1 or match the "
-                f"rollout horizon ({expected_time}), got {cond.shape[1]}"
+                "to_inputs inputs time dimension must be 1 or match the "
+                f"rollout horizon ({expected_time}), got {inputs.shape[1]}"
             )
-        return initial, cond
+        return initial, inputs
 
     def _task_losses(
         self, states: torch.Tensor, params: torch.Tensor, batch: TeacherBatch
@@ -848,15 +1019,20 @@ class BPTTSurrogate:
         return self.stats, self.param_mean, self.param_std
 
     def _sync(self) -> None:
+        # Uses the device-agnostic torch.accelerator API on purpose so timing
+        # brackets stay accurate on CUDA, XPU, and MPS alike (rather than the
+        # CUDA-only torch.cuda.synchronize used elsewhere in the package).
         if self.device.type != "cpu":
             torch.accelerator.synchronize(self.device)
 
 
-def _cond_stats(cond: torch.Tensor, horizon: int) -> tuple[torch.Tensor, torch.Tensor]:
-    if cond.shape[-1] == 0:
-        empty = torch.zeros((1, 1, 0), dtype=cond.dtype, device=cond.device)
+def _input_stats(
+    inputs: torch.Tensor, horizon: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if inputs.shape[-1] == 0:
+        empty = torch.zeros((1, 1, 0), dtype=inputs.dtype, device=inputs.device)
         return empty, empty + 1
-    expanded = cond.expand(-1, horizon, -1) if cond.shape[1] == 1 else cond
+    expanded = inputs.expand(-1, horizon, -1) if inputs.shape[1] == 1 else inputs
     return _standardize(expanded)
 
 

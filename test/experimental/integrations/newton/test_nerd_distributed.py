@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Distributed regression tests for the Newton NeRD trainers and evaluator."""
+"""Distributed regression tests for the Newton NeRD trainer batch sharding."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def _small_nerd_model(spec: NeRDModelSpec) -> NeRDTransformer:
     )
 
 
-def _run_uneven_batch_and_sharded_evaluation(rank: int, world_size: int) -> None:
+def _run_uneven_trainer_batch_sharding(rank: int, world_size: int) -> None:
     os.environ["RANK"] = str(rank)
     os.environ["LOCAL_RANK"] = str(rank)
     DistributedManager._shared_state = {}
@@ -146,7 +146,7 @@ def test_nerd_distributed_uses_active_world_size(monkeypatch) -> None:
     monkeypatch.setenv("MASTER_PORT", "12385")
     torch.multiprocessing.set_start_method("spawn", force=True)
     torch.multiprocessing.spawn(
-        _run_uneven_batch_and_sharded_evaluation,
+        _run_uneven_trainer_batch_sharding,
         args=(world_size,),
         nprocs=world_size,
         join=True,

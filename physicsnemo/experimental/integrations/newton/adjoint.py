@@ -77,13 +77,14 @@ class MultiStartFieldOptimizationResult(FieldOptimizationResult):
     runs: list[FieldOptimizationResult]
     starts: int
     per_start_solver_evals: int
+    total_solver_evals: int
 
 
 def differentiable_rollout(
     env: NewtonEnv,
     *,
-    rollout_steps: int | None = None,
     loss_fn: Callable[[list[Any]], Any],
+    steps: int | None = None,
     field: str = "particle_qd",
 ) -> DifferentiableRollout:
     """Roll the environment out under a Warp tape and backpropagate a scalar loss.
@@ -95,7 +96,7 @@ def differentiable_rollout(
     Args:
         env: A :class:`NewtonEnv` whose model was finalized with
             ``requires_grad=True``.
-        rollout_steps: Number of frames to roll out. Uses ``env.horizon`` when
+        steps: Number of frames to roll out. Uses ``env.horizon`` when
             omitted.
         loss_fn: Receives the kept per-substep states and returns a scalar Warp
             loss array (typically by launching a small Warp kernel on the final
@@ -112,7 +113,7 @@ def differentiable_rollout(
     with torch_warp_stream(env.model.device):
         tape = wp.Tape()
         with tape:
-            rollout = env.rollout(rollout_steps, keep_states=True)
+            rollout = env.rollout(steps, keep_states=True)
             states = cast(list[Any], rollout.states)
             loss = loss_fn(states)
         tape.backward(loss)
@@ -140,7 +141,7 @@ def optimize_field_in_newton(
     field: str = "particle_qd",
     initial: Any = None,
     optimization_steps: int = 24,
-    rollout_steps: int | None = None,
+    steps: int | None = None,
     lr: float = 5.0e-2,
     betas: tuple[float, float] = (0.9, 0.999),
 ) -> FieldOptimizationResult:
@@ -172,7 +173,7 @@ def optimize_field_in_newton(
             reshapeable to the field shape). Defaults to the env's current value.
         optimization_steps: Number of optimizer updates. Each update runs one
             differentiable rollout.
-        rollout_steps: Number of simulated frames per rollout. Uses
+        steps: Number of simulated frames per rollout. Uses
             ``env.horizon`` when omitted.
         lr: Adam learning rate.
         betas: Adam betas.
@@ -184,7 +185,7 @@ def optimize_field_in_newton(
         ``{step, real_loss, wall_ms, solver_evals}``.
     """
 
-    rollout_steps = _resolve_rollout_steps(env, rollout_steps)
+    steps = _resolve_steps(env, steps)
 
     if optimization_steps < 0:
         raise ValueError("optimization_steps must be non-negative")
@@ -216,7 +217,7 @@ def optimize_field_in_newton(
     for step in range(optimization_steps + 1):
         env.reset(**{field: param.detach()})
         rollout = differentiable_rollout(
-            env, rollout_steps=rollout_steps, loss_fn=loss_fn, field=field
+            env, steps=steps, loss_fn=loss_fn, field=field
         )
         real_loss = float(rollout.loss)
         if step == 0:
@@ -260,7 +261,7 @@ def optimize_field_in_newton_multistart(
     initials: Any,
     field: str = "particle_qd",
     optimization_steps: int = 24,
-    rollout_steps: int | None = None,
+    steps: int | None = None,
     lr: float = 5.0e-2,
     betas: tuple[float, float] = (0.9, 0.999),
 ) -> MultiStartFieldOptimizationResult:
@@ -281,21 +282,24 @@ def optimize_field_in_newton_multistart(
         initials: Sequence or array with one initial field value per leading row.
         field: Name of the initial-state field to optimize.
         optimization_steps: Optimizer updates per start.
-        rollout_steps: Number of simulated frames per rollout. Uses
+        steps: Number of simulated frames per rollout. Uses
             ``env.horizon`` when omitted.
         lr: Adam learning rate shared by every branch.
         betas: Adam betas shared by every branch.
 
     Returns:
         The best branch's result fields, plus ``runs`` for every branch,
-        ``best_index``, ``starts``, ``per_start_solver_evals``, and total
-        ``solver_evals`` across all branches.
+        ``best_index``, ``starts``, ``per_start_solver_evals``, and the total
+        solver work across all branches under both ``total_solver_evals`` (the
+        unambiguous aggregate) and ``solver_evals`` (the same aggregate, kept for
+        backward compatibility; note that inside each ``runs`` entry
+        ``solver_evals`` is instead the per-run budget).
     """
 
     if isinstance(initials, torch.Tensor):
-        starts = initials.detach().cpu().numpy().astype(np.float32)
+        starts = initials.detach().cpu().numpy()
     else:
-        starts = np.asarray(initials, dtype=np.float32)
+        starts = np.asarray(initials)
     if starts.ndim == 0 or starts.shape[0] == 0:
         raise ValueError("initials must contain at least one start")
     if starts.ndim == 1:
@@ -307,7 +311,7 @@ def optimize_field_in_newton_multistart(
             field=field,
             initial=initial,
             optimization_steps=optimization_steps,
-            rollout_steps=rollout_steps,
+            steps=steps,
             lr=lr,
             betas=betas,
         )
@@ -319,18 +323,30 @@ def optimize_field_in_newton_multistart(
     best["runs"] = runs
     best["starts"] = len(runs)
     best["per_start_solver_evals"] = int(runs[0]["solver_evals"])
-    best["solver_evals"] = int(sum(run["solver_evals"] for run in runs))
+    # ``total_solver_evals`` is the unambiguous cross-branch sum. The inherited
+    # ``solver_evals`` is also overwritten with that total for backward
+    # compatibility, so it means per-run budget inside each ``runs`` entry but
+    # the serial aggregate at the top level; read ``total_solver_evals`` when an
+    # unambiguous aggregate is wanted.
+    total_solver_evals = int(sum(run["solver_evals"] for run in runs))
+    best["total_solver_evals"] = total_solver_evals
+    best["solver_evals"] = total_solver_evals
     return best
 
 
-def _resolve_rollout_steps(env: NewtonEnv, rollout_steps: int | None) -> int:
-    """Resolve a positive rollout length from the call or environment."""
+def _resolve_steps(env: NewtonEnv, steps: int | None) -> int:
+    """Resolve a non-negative rollout length from the call or environment.
 
-    value = env.horizon if rollout_steps is None else int(rollout_steps)
+    Matches the accepted range of :meth:`NewtonEnv.rollout` (which rejects only
+    negative step counts), so a zero-step rollout is permitted through both
+    entry points.
+    """
+
+    value = env.horizon if steps is None else int(steps)
     if value is None:
         raise ValueError(
-            "rollout_steps is required when the Newton environment has no horizon"
+            "steps is required when the Newton environment has no horizon"
         )
-    if value <= 0:
-        raise ValueError("rollout_steps must be positive")
+    if value < 0:
+        raise ValueError("steps must be non-negative")
     return value

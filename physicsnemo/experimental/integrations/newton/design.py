@@ -25,12 +25,28 @@ import numpy as np
 import torch
 from torch import nn
 
+from physicsnemo.core import ModelMetaData, Module
 from physicsnemo.experimental.integrations.newton.distributed import resolve_device
+from physicsnemo.utils.logging import PythonLogger
 
 EvaluateDesigns = Callable[[np.ndarray], np.ndarray]
 
 
-class DesignSurrogate(nn.Module):
+def _validate_score_prediction(prediction: torch.Tensor, target: torch.Tensor) -> None:
+    if prediction.shape != target.shape:
+        raise ValueError(
+            "design surrogate model must map (batch, design_dim) -> "
+            f"(batch, 1); expected {tuple(target.shape)}, "
+            f"got {tuple(prediction.shape)}"
+        )
+
+
+@dataclass
+class _DesignSurrogateMeta(ModelMetaData):
+    auto_grad: bool = True
+
+
+class DesignSurrogate(Module):
     """A normalized-design-to-score model with a small fit loop.
 
     Inputs are design vectors scaled to the unit cube ``[0, 1]``. The
@@ -41,17 +57,12 @@ class DesignSurrogate(nn.Module):
     def __init__(
         self, model: nn.Module, *, device: str | torch.device | None = None
     ) -> None:
-        super().__init__()
+        super().__init__(meta=_DesignSurrogateMeta())
         self.model = model
         self.register_buffer("target_mean", torch.zeros(1, 1))
         self.register_buffer("target_std", torch.ones(1, 1))
-        self._is_fitted = False
+        self.register_buffer("_is_fitted", torch.tensor(False, dtype=torch.bool))
         self.to(resolve_device(device))
-
-    @property
-    def device(self) -> torch.device:
-        """Current model device."""
-        return self.target_mean.device
 
     @classmethod
     def mlp(
@@ -62,7 +73,12 @@ class DesignSurrogate(nn.Module):
         depth: int = 4,
         device: str | torch.device | None = None,
     ) -> DesignSurrogate:
-        """Build the default PhysicsNeMo fully connected score model."""
+        """Build the default PhysicsNeMo fully connected score model.
+
+        ``hidden_dim`` and ``depth`` map to
+        ``physicsnemo.models.mlp.FullyConnected``'s ``layer_size`` and
+        ``num_layers`` respectively.
+        """
         from physicsnemo.models.mlp import FullyConnected
 
         if design_dim <= 0:
@@ -89,7 +105,13 @@ class DesignSurrogate(nn.Module):
         epochs: int = 200,
         lr: float = 3.0e-3,
     ) -> float:
-        """Fit evaluated normalized designs and return final score-space MSE."""
+        """Fit evaluated normalized designs and return final score-space MSE.
+
+        The returned MSE is computed in eval mode under the final weights, so it
+        matches what :meth:`predict` would produce. Each call freshly constructs
+        the optimizer (no Adam-moment carry-over) but leaves the model weights
+        untouched, so repeated calls warm-start from the previous fit.
+        """
         normalized_designs = _normalized_design_array(normalized_designs)
         scores = np.asarray(scores, dtype=np.float32).reshape(-1)
         if scores.shape != (normalized_designs.shape[0],):
@@ -103,27 +125,40 @@ class DesignSurrogate(nn.Module):
         y = torch.as_tensor(scores, device=self.device).reshape(-1, 1)
         mean = y.mean().reshape(1, 1)
         std = y.std(unbiased=False).clamp_min(1.0e-6).reshape(1, 1)
-        self.target_mean.copy_(mean)
-        self.target_std.copy_(std)
         target = (y - mean) / std
         optimizer = torch.optim.AdamW(
             self.model.parameters(), lr=lr, weight_decay=1.0e-5
         )
-        loss = torch.zeros((), device=self.device)
+        self._is_fitted.fill_(False)
         self.train()
-        for _ in range(epochs):
+        for epoch in range(epochs):
             optimizer.zero_grad(set_to_none=True)
-            loss = nn.functional.mse_loss(self.model(x), target)
+            prediction = self.model(x)
+            try:
+                _validate_score_prediction(prediction, target)
+            except ValueError:
+                self.eval()
+                raise
+            if epoch == 0:
+                self.target_mean.copy_(mean)
+                self.target_std.copy_(std)
+            loss = nn.functional.mse_loss(prediction, target)
             loss.backward()
             optimizer.step()
         self.eval()
-        self._is_fitted = True
-        return float(loss.detach() * std.square().squeeze())
+        # Report the error under the final, eval-mode weights that predict()
+        # uses, rather than the train-mode loss from before the last step.
+        with torch.no_grad():
+            prediction = self.model(x)
+            _validate_score_prediction(prediction, target)
+            final_mse = nn.functional.mse_loss(prediction, target)
+        self._is_fitted.fill_(True)
+        return float(final_mse * std.square().squeeze())
 
     @torch.no_grad()
     def predict(self, normalized_designs: np.ndarray) -> np.ndarray:
         """Predict one score for each normalized design."""
-        if not self._is_fitted:
+        if not bool(self._is_fitted):
             raise RuntimeError("fit the design surrogate before prediction")
         self.eval()
         x = torch.as_tensor(
@@ -136,7 +171,13 @@ class DesignSurrogate(nn.Module):
 
 @dataclass
 class DesignResult:
-    """Evaluated designs and the fitted surrogate returned by :func:`optimize_design`."""
+    """Evaluated designs and the fitted surrogate returned by :func:`optimize_design`.
+
+    The per-design objective is named ``scores`` because Newton is treated here
+    as an opaque black-box evaluator. The differentiable per-candidate optimizers
+    in this package instead minimize a *loss* (see :class:`GroupedDesignResult`);
+    see :func:`optimize_design` for the score-vs-loss convention.
+    """
 
     normalized_designs: np.ndarray
     scores: np.ndarray
@@ -171,7 +212,7 @@ def optimize_design(
     candidate_pool_size: int = 2048,
     seed: int = 0,
     device: str | torch.device | None = None,
-    log: Callable[[str], None] | None = print,
+    log: Callable[[str], None] | None = PythonLogger("design").info,
 ) -> DesignResult:
     """Optimize a unit-cube design using Sobol coverage and surrogate proposals.
 
@@ -181,6 +222,20 @@ def optimize_design(
     physical bounds before running Newton. The initial sample and every guided
     proposal are re-evaluated by Newton; the surrogate only decides which
     designs should receive that expensive evaluation.
+
+    ``rounds`` is the number of outer surrogate-guided re-evaluation batches, a
+    distinct quantity from the per-update gradient-iteration counts used by the
+    gradient-descent optimizers in this package (e.g. ``optimization_steps``);
+    each round here runs ``surrogate_epochs`` internal training epochs.
+
+    The returned objective is called a *score* because Newton is treated here as
+    an opaque black-box evaluator; the differentiable per-candidate optimizers in
+    this package instead minimize a *loss*.
+
+    ``device`` only takes effect when this function constructs the default
+    surrogate. When a ``surrogate`` is supplied it is ignored, and the supplied
+    surrogate's own device is used; set the device on the surrogate before
+    passing it in.
     """
     if design_dim <= 0:
         raise ValueError("design_dim must be positive")

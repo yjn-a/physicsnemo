@@ -24,7 +24,7 @@ read ``state_in``, write the predicted next state into ``state_out``. Hand one t
 (``step_mode="correct"``)::
 
     env = NewtonEnv.from_model(
-        model, observe=obs, step_model=learned_step, step_mode="replace"
+        model, observe=observe_fn, step_model=learned_step, step_mode="replace"
     )
     rollout = env.rollout(steps=120)   # the learned step drives the simulation
 
@@ -55,13 +55,32 @@ class NewtonStepModel(Protocol):
 
 
 def write_state_fields(state: Any, **fields: torch.Tensor) -> None:
-    """Write predicted fields into a Newton state in place.
+    """Write fields into a Newton state (or control) object in place.
+
+    This is the generic, stream-guarded counterpart to :func:`field_to_torch`:
+    it accepts any Newton object, so it also writes control inputs, for example
+    ``write_state_fields(env.control, joint_f=tau)`` -- prefer it over a raw
+    ``.copy_()`` so writes go through the Warp/Torch stream guard. ``state`` names
+    the target only for the common case.
 
     ``write_state_fields(state_out, body_q=q, body_qd=qd)`` copies each tensor into the
     matching Warp array. A device or dtype conversion may allocate a temporary
     tensor, but never requires a host round trip. Writes mutate simulation state
     under ``no_grad``; this deployment helper is not a functional Torch-autograd
     operator. Remember Newton's layouts: ``body_q`` is
-    ``[position, quaternion]`` and ``body_qd`` is ``[linear, angular]``."""
+    ``[position, quaternion]`` and ``body_qd`` is ``[linear, angular]``.
+
+    Targeting a physics family this simulation does not have raises a
+    field-named error: an unknown attribute raises :class:`AttributeError`, and a
+    present-but-unallocated family (a ``None`` field, such as ``body_q`` in a
+    particle-only sim) raises :class:`ValueError`."""
     for name, value in fields.items():
-        _assign_value(getattr(state, name), value)
+        if not hasattr(state, name):
+            raise AttributeError(f"state has no field {name!r}")
+        target = getattr(state, name)
+        if target is None:
+            raise ValueError(
+                f"state field {name!r} is not allocated; this physics family is "
+                "not present in the simulation"
+            )
+        _assign_value(target, value)

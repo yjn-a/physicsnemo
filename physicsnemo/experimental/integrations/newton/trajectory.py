@@ -19,16 +19,16 @@
 A rollout from :meth:`NewtonEnv.rollout` is a ``(time, *feature)`` observation
 trajectory. To train a next-step model on it you need sliding windows, optional
 normalization, and a ``DataLoader`` -- all of which PhysicsNeMo already provides.
-This module provides the adapter: :class:`TrajectoryWindowReader` is a
-:class:`physicsnemo.datapipes.Reader` of ``input -> next`` windows, and
-:func:`trajectory_dataset` wraps it in a :class:`physicsnemo.datapipes.Dataset`
-with a :class:`~physicsnemo.datapipes.transforms.normalize.Normalize` transform.
+This module provides the adapter: ``TrajectoryWindowReader`` is a
+``physicsnemo.datapipes.Reader`` of ``input -> next`` windows, and
+``trajectory_dataset`` wraps it in a ``physicsnemo.datapipes.Dataset`` with a
+``Normalize`` transform.
 
 .. code-block:: python
 
     from physicsnemo.datapipes import DataLoader
     roll = env.rollout(steps=64)
-    data = trajectory_dataset(roll.observations, window=8, horizon=1)
+    data = trajectory_dataset(roll.observations, window=8, predict_steps=1)
     for batch in DataLoader(data, batch_size=32):
         x, y = batch["input"], batch["target"]
 
@@ -49,10 +49,10 @@ from physicsnemo.experimental.integrations.newton.data import field_to_torch
 
 
 class TrajectoryWindowReader(Reader):
-    """A :class:`physicsnemo.datapipes.Reader` of sliding windows over trajectories.
+    """A ``physicsnemo.datapipes.Reader`` of sliding windows over trajectories.
 
-    Each sample is ``{"input": (window, *feature), "target": (horizon, *feature)}``
-    where ``target`` is the ``horizon`` frames immediately after ``input``. Windows
+    Each sample is ``{"input": (window, *feature), "target": (predict_steps, *feature)}``
+    where ``target`` is the ``predict_steps`` frames immediately after ``input``. Windows
     never straddle two trajectories, so a list of separate rollouts is windowed
     independently.
 
@@ -60,7 +60,7 @@ class TrajectoryWindowReader(Reader):
         trajectories: One ``(time, *feature)`` tensor, or a sequence of them
             (e.g. several rollouts, or one per parallel world).
         window: Number of input frames per sample.
-        horizon: Number of target frames immediately following the window.
+        predict_steps: Number of target frames immediately following the window.
         stride: Step between successive window starts.
     """
 
@@ -69,13 +69,17 @@ class TrajectoryWindowReader(Reader):
         trajectories: torch.Tensor | Sequence[torch.Tensor],
         *,
         window: int,
-        horizon: int = 1,
+        predict_steps: int = 1,
         stride: int = 1,
     ) -> None:
         super().__init__()
-        self.window, self.horizon, self.stride = int(window), int(horizon), int(stride)
-        if self.window <= 0 or self.horizon <= 0 or self.stride <= 0:
-            raise ValueError("window, horizon, and stride must be positive")
+        self.window, self.predict_steps, self.stride = (
+            int(window),
+            int(predict_steps),
+            int(stride),
+        )
+        if self.window <= 0 or self.predict_steps <= 0 or self.stride <= 0:
+            raise ValueError("window, predict_steps, and stride must be positive")
         items = (
             [trajectories]
             if isinstance(trajectories, torch.Tensor)
@@ -91,7 +95,7 @@ class TrajectoryWindowReader(Reader):
         feature_shape = self._traj[0].shape[1:]
         if any(traj.shape[1:] != feature_shape for traj in self._traj[1:]):
             raise ValueError("all trajectories must have the same feature shape")
-        span = self.window + self.horizon
+        span = self.window + self.predict_steps
         self._index = [
             (ti, start)
             for ti, traj in enumerate(self._traj)
@@ -99,8 +103,13 @@ class TrajectoryWindowReader(Reader):
         ]
         if not self._index:
             raise ValueError(
-                f"no windows: need at least window + horizon = {span} frames per trajectory"
+                f"no windows: need at least window + predict_steps = {span} frames per trajectory"
             )
+
+    @property
+    def trajectories(self) -> list[torch.Tensor]:
+        """The prepared per-trajectory tensors (converted, validated, float32 CPU)."""
+        return self._traj
 
     def __len__(self) -> int:
         return len(self._index)
@@ -110,14 +119,23 @@ class TrajectoryWindowReader(Reader):
         traj = self._traj[ti]
         return {
             "input": traj[start : start + self.window],
-            "target": traj[start + self.window : start + self.window + self.horizon],
+            "target": traj[
+                start + self.window : start + self.window + self.predict_steps
+            ],
         }
 
 
 def _fit_mean_std(
     trajectories: Sequence[torch.Tensor], eps: float = 1.0e-6
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-feature mean/std over all frames, in one streamed pass (no window blow-up)."""
+    """Per-last-channel mean/std in one streamed pass (no window blow-up).
+
+    Statistics are computed over the final feature axis and pooled across time
+    and every other leading feature axis: for a ``(time, N, 3)`` trajectory the
+    result is a ``(3,)`` mean/std pooled over all frames and all ``N`` entries,
+    which :class:`~physicsnemo.datapipes.transforms.normalize.Normalize`
+    broadcasts back over those axes at apply time.
+    """
     feature = trajectories[0].shape[-1]
     count, total, total_sq = (
         0,
@@ -138,25 +156,31 @@ def trajectory_dataset(
     trajectories: torch.Tensor | Sequence[torch.Tensor],
     *,
     window: int,
-    horizon: int = 1,
+    predict_steps: int = 1,
     stride: int = 1,
     normalize: bool = True,
     device: str | torch.device | None = None,
 ) -> Dataset:
-    """Build a PhysicsNeMo :class:`~physicsnemo.datapipes.Dataset` of windowed rollouts.
+    """Build a PhysicsNeMo ``Dataset`` of windowed rollouts.
 
-    Wraps :class:`TrajectoryWindowReader` and, when ``normalize=True``, fits
-    mean/std statistics over the final feature axis and applies a shared
+    Wraps ``TrajectoryWindowReader`` and, when ``normalize=True``, fits
+    mean/std statistics per last-axis channel -- pooled across time and all other
+    leading feature axes (e.g. across all ``N`` particles of a ``(time, N, 3)``
+    trajectory) -- and applies a shared
     :class:`~physicsnemo.datapipes.transforms.normalize.Normalize` to ``input`` and
     ``target`` (same feature axis, so one stat set is correct). The returned dataset
     works directly with ``torch.utils.data.DataLoader``.
     """
     reader = TrajectoryWindowReader(
-        trajectories, window=window, horizon=horizon, stride=stride
+        trajectories, window=window, predict_steps=predict_steps, stride=stride
     )
     transforms = None
     if normalize:
-        mean, std = _fit_mean_std(reader._traj)
+        mean, std = _fit_mean_std(reader.trajectories)
+        # "input" and "target" share the same physical channels, so they share one
+        # stat set; the same tensor is intentionally aliased under both keys.
+        # Safe because Normalize only ever reads these stats (never updates one in
+        # place); clone for the second key if a future Normalize mutates a stat.
         transforms = Normalize(
             ["input", "target"],
             method="mean_std",

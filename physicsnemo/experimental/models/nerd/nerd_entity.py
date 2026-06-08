@@ -114,26 +114,54 @@ class NeRDEntityTransformer(Module):
         Per-entity output delta width.
     num_entities : int
         Number of entities in each frame.
-    context_frames : int, optional, default=8
-        Maximum deployed history length.
-    hidden_size : int, optional, default=192
-        Token embedding width.
-    entity_depth : int, optional, default=3
-        Number of within-frame entity-attention blocks.
-    temporal_depth : int, optional, default=4
-        Number of causal temporal-attention blocks.
-    num_heads : int, optional, default=6
-        Attention-head count.
-    mlp_ratio : float, optional, default=4.0
-        Residual MLP expansion ratio.
-    head_hidden : int, optional, default=256
-        Hidden width of the output head.
-    head_layers : int, optional, default=2
-        Hidden-layer count of the output head.
-    dropout : float, optional, default=0.0
-        Attention, projection, and residual-head dropout rate.
-    bias : bool, optional, default=True
-        Whether attention projections and LayerNorms carry bias.
+    context_frames : int
+        Maximum deployed history length. Defaults to 8.
+    hidden_size : int
+        Token embedding width. Defaults to 192.
+    entity_depth : int
+        Number of within-frame entity-attention blocks. Defaults to 3.
+    temporal_depth : int
+        Number of causal temporal-attention blocks. Defaults to 4.
+    num_heads : int
+        Attention-head count. Defaults to 6.
+    mlp_ratio : float
+        Residual MLP expansion ratio. Defaults to 4.
+    head_hidden : int
+        Hidden width of the output head. Defaults to 256.
+    head_layers : int
+        Hidden-layer count of the output head. Defaults to 2.
+    dropout : float
+        Dropout rate applied to attention, projections, the residual head, and
+        the embedding sum. Defaults to 0.
+    bias : bool
+        Whether attention projections and LayerNorms carry bias. Defaults to
+        true.
+
+    Forward
+    -------
+    features : torch.Tensor
+        Entity-feature history, shape
+        :math:`(B, T, N, \text{feature\_dim})` with :math:`T \leq`
+        ``context_frames`` and :math:`N =` ``num_entities``.
+
+    Outputs
+    -------
+    torch.Tensor
+        Per-entity, per-frame prediction, shape
+        :math:`(B, T, N, \text{prediction\_dim})`.
+
+    Example
+    -------
+    >>> import torch
+    >>> from physicsnemo.experimental.models.nerd import NeRDEntityTransformer
+    >>> model = NeRDEntityTransformer(
+    ...     feature_dim=5, prediction_dim=4, num_entities=3, context_frames=8
+    ... )
+    >>> features = torch.randn(2, 8, 3, 5)
+    >>> model(features).shape
+    torch.Size([2, 8, 3, 4])
+    >>> model(features)[:, -1].shape
+    torch.Size([2, 3, 4])
     """
 
     def __init__(
@@ -167,6 +195,12 @@ class NeRDEntityTransformer(Module):
         self.context_frames = context_frames
         self.hidden_size = hidden_size
 
+        # Unlike the nanoGPT-port NeRDTransformer, which applies an explicit
+        # normal(0, 0.02) embedding/linear init plus scaled-residual projection
+        # init, this is a distinct architecture with no nanoGPT reference to stay
+        # faithful to. It intentionally relies on PyTorch default init for the
+        # embeddings and feature_proj and on FCLayer's xavier_uniform + zero-bias
+        # init for the FullyConnected MLP and head layers.
         self.feature_proj = nn.Linear(feature_dim, hidden_size)
         self.entity_embed = nn.Embedding(num_entities, hidden_size)
         self.time_embed = nn.Embedding(context_frames, hidden_size)
@@ -184,6 +218,9 @@ class NeRDEntityTransformer(Module):
             ]
         )
         self.norm = nn.LayerNorm(hidden_size, bias=bias)
+        # The regression head deliberately uses SiLU rather than the residual
+        # blocks' GELU: its smooth, non-saturating shape is well suited to the
+        # continuous per-entity delta regression this head emits.
         self.head = FullyConnected(
             in_features=hidden_size,
             layer_size=head_hidden,
@@ -206,6 +243,8 @@ class NeRDEntityTransformer(Module):
             raise ValueError(
                 f"expected feature_dim {self.feature_dim}, got {features.shape[-1]}"
             )
+        if time_count == 0:
+            raise ValueError("sequence length must be at least 1")
         if time_count > self.context_frames:
             raise ValueError(
                 f"sequence length {time_count} exceeds context_frames {self.context_frames}"

@@ -19,4 +19,4 @@
 from .nerd import NeRDTransformer
 from .nerd_entity import NeRDEntityTransformer
 
-__all__ = ["NeRDEntityTransformer", "NeRDTransformer"]
+__all__ = ["NeRDTransformer", "NeRDEntityTransformer"]

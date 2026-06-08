@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,10 +37,14 @@ import torch
 import warp as wp
 
 import physicsnemo.experimental.integrations.newton.adjoint as newton_adjoint
+import physicsnemo.experimental.integrations.newton.visualization as newton_visualization
 from physicsnemo.experimental.integrations.newton import (
     BPTTSurrogate,
+    DesignSpace,
     DesignSurrogate,
+    DesignVariable,
     DifferentiableRollout,
+    GroupedDesignResult,
     NewtonComponents,
     NewtonEnv,
     ResidualDynamics,
@@ -49,12 +54,15 @@ from physicsnemo.experimental.integrations.newton import (
     collect_teacher_batch,
     differentiable_rollout,
     field_to_torch,
+    grouped_candidate_ranking_loss,
     joints,
     load_example_scene,
     optimize_design,
     optimize_field_in_newton,
     optimize_field_in_newton_multistart,
+    optimize_grouped_design,
     particles,
+    shortlist_grouped_candidates,
 )
 from physicsnemo.experimental.integrations.newton.components import (
     _components_from_model,
@@ -88,6 +96,14 @@ class FakeState:
     def assign(self, other: "FakeState") -> None:
         self.particle_q = other.particle_q.clone()
         self.particle_qd = other.particle_qd.clone()
+
+
+def test_cpu_capture_guard_is_scoped_to_affected_newton_versions(monkeypatch) -> None:
+    monkeypatch.setattr(newton_visualization, "version", lambda _: "1.2.1")
+    assert newton_visualization._newton_cpu_capture_is_unsafe()
+
+    monkeypatch.setattr(newton_visualization, "version", lambda _: "1.2.2")
+    assert not newton_visualization._newton_cpu_capture_is_unsafe()
 
 
 class FakeModel:
@@ -135,6 +151,15 @@ def _skip_without_cuda() -> None:
         str(d).startswith("cuda") for d in wp.get_devices()
     ):
         pytest.skip("CUDA device unavailable")
+
+
+def _require_newton():
+    """Import Newton or skip; the integration treats it as an optional extra."""
+    try:
+        import newton
+    except Exception as error:  # noqa: BLE001
+        pytest.skip(f"Newton unavailable: {error}")
+    return newton
 
 
 # --------------------------------------------------------------------------- #
@@ -348,7 +373,11 @@ def test_env_from_scene_preserves_initial_state_and_supplied_contacts() -> None:
         state_0=initial,
         contacts=contacts,
     )
-    env = NewtonEnv.from_scene(scene, observe=observe_q)
+    env = NewtonEnv.from_scene(
+        scene,
+        observe=observe_q,
+        collide_each_substep=False,
+    )
     env.reset()
     env.step()
     assert torch.equal(env.state.particle_q, initial.particle_q)
@@ -486,7 +515,7 @@ def test_env_empty_rollout_stays_on_model_device() -> None:
 # differentiable rollout (real Newton)
 # --------------------------------------------------------------------------- #
 def _free_particle_env(device: str = "cpu") -> NewtonEnv:
-    import newton
+    newton = _require_newton()
 
     builder = newton.ModelBuilder()
     builder.add_particle(
@@ -514,7 +543,7 @@ def test_env_rollout_snapshots_real_newton_ping_pong_buffers() -> None:
 
 
 def test_env_from_model_auto_constructs_collision_pipeline() -> None:
-    import newton
+    newton = _require_newton()
 
     builder = newton.ModelBuilder()
     builder.add_particle(pos=wp.vec3(0.0, 0.0, 1.0), vel=wp.vec3(), mass=1.0)
@@ -562,9 +591,7 @@ def test_differentiable_rollout_returns_states_adjoint_loss() -> None:
         )
         return loss
 
-    result = differentiable_rollout(
-        env, rollout_steps=5, loss_fn=loss_fn, field="particle_qd"
-    )
+    result = differentiable_rollout(env, steps=5, loss_fn=loss_fn, field="particle_qd")
     assert result.observations.shape == (6, 3)
     assert result.adjoint.shape == (1, 3)
     assert result.loss.ndim == 0
@@ -577,7 +604,7 @@ def test_differentiable_rollout_returns_states_adjoint_loss() -> None:
 
 
 def test_differentiable_rollout_requires_gradients() -> None:
-    import newton
+    newton = _require_newton()
 
     builder = newton.ModelBuilder()
     builder.add_particle(
@@ -599,16 +626,14 @@ def test_differentiable_rollout_requires_gradients() -> None:
         return loss
 
     with pytest.raises(RuntimeError):
-        differentiable_rollout(
-            env, rollout_steps=2, loss_fn=loss_fn, field="particle_qd"
-        )
+        differentiable_rollout(env, steps=2, loss_fn=loss_fn, field="particle_qd")
 
 
 # --------------------------------------------------------------------------- #
 # surrogate utilities
 # --------------------------------------------------------------------------- #
 def test_residual_dynamics_default_mlp_is_shaped() -> None:
-    model = ResidualDynamics.mlp(state_dim=4, cond_dim=2, hidden_dim=8, depth=2)
+    model = ResidualDynamics.mlp(state_dim=4, input_dim=2, hidden_dim=8, depth=2)
     assert model(torch.zeros(5, 4), torch.zeros(5, 2)).shape == (5, 4)
     assert model(torch.ones(3, 4), torch.zeros(3, 2)).shape == (3, 4)
 
@@ -620,7 +645,7 @@ def test_residual_dynamics_wraps_any_core_and_adds_residual() -> None:
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return x.new_zeros((*x.shape[:-1], 4))
 
-    model = ResidualDynamics(ZeroCore(), state_dim=4, cond_dim=2)
+    model = ResidualDynamics(ZeroCore(), state_dim=4, input_dim=2)
     state = torch.randn(6, 4)
     assert torch.equal(model(state, torch.randn(6, 2)), state)
 
@@ -633,7 +658,7 @@ def test_standardize_reduces_sample_and_time_axes() -> None:
 
 
 def test_rollout_model_produces_horizon_plus_one_states() -> None:
-    model = ResidualDynamics.mlp(state_dim=2, cond_dim=0, hidden_dim=4, depth=1)
+    model = ResidualDynamics.mlp(state_dim=2, input_dim=0, hidden_dim=4, depth=1)
     stats = _RolloutStats(
         torch.zeros(1, 1, 2),
         torch.ones(1, 1, 2),
@@ -745,7 +770,7 @@ def _surrogate() -> BPTTSurrogate:
     return BPTTSurrogate(
         state_dim=2,
         param_dim=2,
-        cond_dim=2,
+        input_dim=2,
         to_inputs=lambda params, batch: (
             batch.states[:, 0, :].to(params),
             params[:, None, :],
@@ -767,6 +792,11 @@ def test_bptt_surrogate_fit_and_evaluate() -> None:
     } <= metrics.keys()
     held = surrogate.evaluate(_synthetic_batch(seed=1))
     assert {"rollout_rmse", "adjoint_cosine_mean", "adjoint_cosine_min"} <= held.keys()
+    assert held["surrogate_grad_batch_size"] == 6
+    assert held["surrogate_grad_ms_per_sample"] == pytest.approx(
+        held["surrogate_grad_batch_ms"] / held["surrogate_grad_batch_size"]
+    )
+    assert held["surrogate_grad_ms"] == held["surrogate_grad_ms_per_sample"]
     assert np.isfinite(held["rollout_rmse"])
     assert surrogate.rollout(torch.zeros(2, 2), _synthetic_batch().head(2)).shape == (
         2,
@@ -792,9 +822,9 @@ def test_bptt_surrogate_requires_fit_and_valid_callback_shapes() -> None:
         bad_loss.fit(_synthetic_batch(), epochs=1)
 
 
-def test_residual_dynamics_validates_conditioning_shape() -> None:
-    model = ResidualDynamics(torch.nn.Linear(3, 2), state_dim=2, cond_dim=1)
-    with pytest.raises(ValueError, match="conditioning"):
+def test_residual_dynamics_validates_inputs_shape() -> None:
+    model = ResidualDynamics(torch.nn.Linear(3, 2), state_dim=2, input_dim=1)
+    with pytest.raises(ValueError, match="inputs"):
         model(torch.zeros(4, 2))
     with pytest.raises(ValueError, match="batch dimensions"):
         model(torch.zeros(4, 2), torch.zeros(3, 1))
@@ -823,7 +853,8 @@ def test_bptt_surrogate_optimize_multistart_selects_best_candidate() -> None:
         float(np.min(plan["candidate_best_task_losses"]))
     )
     np.testing.assert_allclose(
-        plan["best_params"], plan["candidate_best_params"][plan["best_index"] :][:1]
+        plan["best_params"],
+        plan["candidate_best_params"][plan["best_index"] : plan["best_index"] + 1],
     )
 
 
@@ -834,6 +865,29 @@ def test_bptt_surrogate_optimize_multistart_preserves_supplied_start() -> None:
     task.parameters.fill_(20.0)
     plan = surrogate.optimize_multistart(task, starts=4, steps=0, seed=7)
     np.testing.assert_allclose(plan["candidate_initial_params"][0], [20.0, 20.0])
+
+
+def test_bptt_surrogate_optimize_multistart_accepts_explicit_starts() -> None:
+    surrogate = _surrogate()
+    surrogate.fit(_synthetic_batch(), epochs=2)
+    task = _synthetic_batch(seed=2).head(1)
+    starts = np.array([[1.0, 2.0], [3.0, 4.0], [-1.0, -2.0]], np.float32)
+    plan = surrogate.optimize_multistart(
+        task,
+        starts=3,
+        initial_params=starts,
+        steps=0,
+        seed=7,
+    )
+    np.testing.assert_allclose(plan["candidate_initial_params"], starts)
+
+    with pytest.raises(ValueError, match="exactly 4 starts"):
+        surrogate.optimize_multistart(
+            task,
+            starts=4,
+            initial_params=starts,
+            steps=0,
+        )
 
 
 def test_bptt_surrogate_validate_in_newton() -> None:
@@ -899,7 +953,7 @@ def test_optimize_field_defaults_to_current_env_value(
         env,
         loss_fn=lambda _states: None,
         optimization_steps=0,
-        rollout_steps=1,
+        steps=1,
     )
     np.testing.assert_array_equal(result["best_params"], [3.0, 2.0, 1.0])
 
@@ -908,6 +962,7 @@ def test_optimize_field_defaults_to_current_env_value(
 # headless scene loading (real Newton)
 # --------------------------------------------------------------------------- #
 def test_load_example_scene_is_headless_and_overrides_substeps() -> None:
+    _require_newton()
     from newton.examples.diffsim.example_diffsim_ball import Example as BallScene
 
     original_capture = BallScene.capture
@@ -918,12 +973,19 @@ def test_load_example_scene_is_headless_and_overrides_substeps() -> None:
     assert scene.sim_substeps == 2
     env = NewtonEnv.from_scene(scene, observe=lambda s: field_to_torch(s.particle_q)[0])
     assert env.substeps == 2
-    assert env.collide_each_substep is False
+    assert env.collide_each_substep is True
+    authored_contacts = NewtonEnv.from_scene(
+        scene,
+        observe=lambda s: field_to_torch(s.particle_q)[0],
+        collide_each_substep=False,
+    )
+    assert authored_contacts.collide_each_substep is False
     with pytest.raises(ValueError, match="positive"):
         load_example_scene(BallScene, device="cpu", substeps=0)
 
 
 def test_load_example_scene_uses_parser_defaults_and_argument_overrides() -> None:
+    _require_newton()
     import argparse
 
     class ArgumentScene:
@@ -948,6 +1010,8 @@ def test_load_example_scene_uses_parser_defaults_and_argument_overrides() -> Non
 
 
 def test_env_from_example_builds_and_wraps_in_one_call() -> None:
+    _require_newton()
+
     class Example:
         def __init__(self, viewer, args):
             del viewer, args
@@ -1111,6 +1175,38 @@ def test_design_surrogate_wraps_any_core() -> None:
     assert surrogate.predict(np.zeros((4, 3), np.float32)).shape == (4,)
 
 
+def test_design_surrogate_rejects_broadcastable_model_output() -> None:
+    class ExtraDimension(torch.nn.Linear):
+        def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+            return super().forward(inputs).unsqueeze(-1)
+
+    surrogate = DesignSurrogate(ExtraDimension(2, 1))
+    with pytest.raises(ValueError, match=r"expected \(4, 1\), got \(4, 1, 1\)"):
+        surrogate.fit(
+            np.zeros((4, 2), dtype=np.float32),
+            np.zeros(4, dtype=np.float32),
+            epochs=1,
+        )
+    assert not bool(surrogate._is_fitted)
+
+
+def test_design_surrogate_checkpoint_preserves_fitted_state() -> None:
+    rng = np.random.default_rng(0)
+    designs = rng.random((12, 2), dtype=np.float32)
+    scores = designs.sum(axis=1)
+    surrogate = DesignSurrogate.mlp(2, hidden_dim=8, depth=1, device="cpu")
+    surrogate.fit(designs, scores, epochs=5)
+    expected = surrogate.predict(designs)
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "design_surrogate.mdlus"
+        surrogate.save(path)
+        loaded = DesignSurrogate.from_checkpoint(path)
+
+    assert bool(loaded._is_fitted)
+    np.testing.assert_allclose(loaded.predict(designs), expected)
+
+
 def test_design_surrogate_requires_fit_and_normalized_inputs() -> None:
     surrogate = DesignSurrogate(torch.nn.Linear(2, 1))
     with pytest.raises(RuntimeError, match="fit the design surrogate"):
@@ -1119,6 +1215,161 @@ def test_design_surrogate_requires_fit_and_normalized_inputs() -> None:
         surrogate.fit(
             np.array([[1.2, 0.0]], np.float32), np.zeros(1, np.float32), epochs=1
         )
+
+
+def test_optimize_grouped_design_selects_poses_and_shared_design() -> None:
+    pose_targets = torch.tensor(
+        [
+            [[0.15, 0.80], [0.30, 0.70]],
+            [[0.65, 0.20], [0.55, 0.10]],
+        ],
+        dtype=torch.float32,
+    )
+
+    def grouped_losses(designs: torch.Tensor) -> torch.Tensor:
+        x = designs[:, None, None, :]
+        return (x - pose_targets.to(designs.device)).square().sum(dim=-1)
+
+    result = optimize_grouped_design(
+        grouped_losses,
+        design_dim=2,
+        starts=8,
+        steps=120,
+        lr=0.08,
+        top_k_schedule=((0.0, 2), (0.5, 1)),
+        device="cpu",
+        seed=4,
+    )
+
+    assert isinstance(result, GroupedDesignResult)
+    assert result.designs.shape == (8, 2)
+    assert result.candidate_indices.shape == (8, 2)
+    assert result.history.shape == (121, 8)
+    assert result.design_history.shape == (121, 8, 2)
+    assert np.all((result.designs >= 0.0) & (result.designs <= 1.0))
+    assert result.best_loss < result.history[0].min()
+    np.testing.assert_allclose(result.best_design, [0.425, 0.45], atol=0.12)
+    candidates, steps, trajectories = result.trajectory_candidates(
+        snapshots=4,
+        include_initial=True,
+    )
+    assert candidates.shape == (32, 2)
+    assert steps.shape == trajectories.shape == (32,)
+    assert set(steps) == {0, 40, 80, 120}
+    assert set(trajectories) == set(range(8))
+    with pytest.raises(ValueError, match="positive"):
+        result.trajectory_candidates(0)
+
+
+def test_optimize_grouped_design_validates_callback_shape() -> None:
+    with pytest.raises(ValueError, match="groups, candidates"):
+        optimize_grouped_design(
+            lambda designs: designs.square(),
+            design_dim=2,
+            starts=2,
+            steps=1,
+            device="cpu",
+        )
+
+
+def test_optimize_grouped_design_respects_trust_region() -> None:
+    starts = np.asarray([[0.20, 0.80], [0.70, 0.30]], dtype=np.float32)
+
+    def grouped_losses(designs: torch.Tensor) -> torch.Tensor:
+        return designs.square().sum(dim=-1)[:, None, None]
+
+    result = optimize_grouped_design(
+        grouped_losses,
+        design_dim=2,
+        starts=starts,
+        steps=80,
+        lr=0.1,
+        trust_radius=0.05,
+        device="cpu",
+    )
+
+    distances = np.abs(result.designs[:, None, :] - starts[None, :, :]).max(axis=2)
+    assert np.all(distances.min(axis=1) <= 0.05001)
+    with pytest.raises(ValueError, match="trust_radius"):
+        optimize_grouped_design(
+            grouped_losses,
+            design_dim=2,
+            starts=starts,
+            steps=1,
+            trust_radius=0.0,
+            device="cpu",
+        )
+
+
+def test_optimize_grouped_design_accepts_a_physical_design_space() -> None:
+    design_space = DesignSpace(
+        (
+            DesignVariable("length", 0.1, 0.3),
+            DesignVariable("count", 2.0, 4.0, kind="integer"),
+        )
+    )
+
+    def grouped_losses(designs: torch.Tensor) -> torch.Tensor:
+        target = torch.tensor((0.5, 0.7), device=designs.device)
+        return (designs - target).square().sum(dim=-1)[:, None, None]
+
+    result = optimize_grouped_design(
+        grouped_losses,
+        design_space=design_space,
+        starts=4,
+        steps=40,
+        lr=0.1,
+        device="cpu",
+    )
+
+    assert result.design_space is design_space
+    assert result.best_physical_design.shape == (2,)
+    assert result.best_physical_design[1] in (2.0, 3.0, 4.0)
+    with pytest.raises(ValueError, match="does not match"):
+        optimize_grouped_design(
+            grouped_losses,
+            design_dim=3,
+            design_space=design_space,
+            starts=2,
+            steps=1,
+            device="cpu",
+        )
+
+
+def test_shortlist_grouped_candidates_orders_each_group() -> None:
+    losses = np.asarray(
+        [
+            [[3.0, 1.0, 2.0], [0.2, 0.4, 0.1]],
+            [[-1.0, 4.0, 0.0], [8.0, 7.0, 6.0]],
+        ]
+    )
+
+    selected = shortlist_grouped_candidates(losses, count=2)
+
+    assert selected.shape == (2, 2, 2)
+    assert np.array_equal(selected[0, 0], [1, 2])
+    assert np.array_equal(selected[0, 1], [2, 0])
+    assert np.array_equal(selected[1, 0], [0, 2])
+
+
+def test_grouped_candidate_ranking_loss_rewards_correct_order() -> None:
+    targets = torch.tensor(
+        [
+            [0.1, 0.5, 1.0, 0.8, 0.2, 0.6],
+            [0.7, 0.2, 0.5, 0.1, 0.4, 0.9],
+        ]
+    )
+    groups = torch.tensor([0, 0, 0, 1, 1, 1])
+    accurate = targets.clone().requires_grad_(True)
+    reversed_order = (1.1 - targets).requires_grad_(True)
+
+    accurate_loss = grouped_candidate_ranking_loss(accurate, targets, groups)
+    reversed_loss = grouped_candidate_ranking_loss(reversed_order, targets, groups)
+    accurate_loss.backward()
+
+    assert accurate_loss < reversed_loss
+    assert accurate.grad is not None
+    assert torch.isfinite(accurate.grad).all()
 
 
 def test_distributed_helpers_default_to_single_process() -> None:
@@ -1184,14 +1435,14 @@ def test_trajectory_windows_and_dataset_shapes() -> None:
     )
 
     traj = torch.arange(10 * 2, dtype=torch.float32).reshape(10, 2)  # (time=10, feat=2)
-    reader = TrajectoryWindowReader(traj, window=3, horizon=1)
+    reader = TrajectoryWindowReader(traj, window=3, predict_steps=1)
     assert len(reader) == 7  # 10 - (3 + 1) + 1
     sample = reader._load_sample(0)
     assert torch.equal(sample["input"], traj[0:3]) and torch.equal(
         sample["target"], traj[3:4]
     )
 
-    dataset = trajectory_dataset(traj, window=3, horizon=1, normalize=False)
+    dataset = trajectory_dataset(traj, window=3, predict_steps=1, normalize=False)
     batch = next(iter(DataLoader(dataset, batch_size=4)))
     assert batch["input"].shape == (4, 3, 2) and batch["target"].shape == (4, 1, 2)
 
@@ -1205,7 +1456,7 @@ def test_trajectory_windows_validate_public_contract() -> None:
         TrajectoryWindowReader(torch.zeros(4, 2), window=0)
     with pytest.raises(ValueError, match="same feature"):
         TrajectoryWindowReader(
-            [torch.zeros(4, 2), torch.zeros(4, 3)], window=2, horizon=1
+            [torch.zeros(4, 2), torch.zeros(4, 3)], window=2, predict_steps=1
         )
 
 
@@ -1215,7 +1466,7 @@ def test_trajectory_dataset_normalizes() -> None:
 
     torch.manual_seed(0)
     traj = torch.randn(40, 3) * 5.0 + 2.0
-    dataset = trajectory_dataset(traj, window=4, horizon=1, normalize=True)
+    dataset = trajectory_dataset(traj, window=4, predict_steps=1, normalize=True)
     batches = list(DataLoader(dataset, batch_size=8))
     inputs = torch.cat([b["input"].reshape(-1, 3) for b in batches])
     assert (

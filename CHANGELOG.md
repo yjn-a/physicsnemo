@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added reusable simulator-trained geometry-design building blocks:
+  `PointNetMLP`, normalized point-cloud context extraction, generic Newton
+  primitive/mesh objects, grouped candidate ranking and shortlisting, layered
+  dataset provenance, trajectory-aware diverse proposal selection, and the
+  articulated gripper co-design teaching example.
+
 - Adds radiation transport example (`examples/nuclear_engineering/radiation_transport`)
 - Adds agent skills structure, and initial skill for 'discoverability'.
 - Adds xDeepONet to experimental models
@@ -67,13 +73,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   training; fully autoregressive held-out evaluation; checkpoint bundles; and
   live-state deployment through the common `NewtonStepModel` and `NewtonEnv`
   contracts.
+- Adds `PointNetEncoder` to the PhysicsNeMo model zoo for permutation-invariant
+  point-set embeddings with max or mean pooling.
+- Adds `optimize_grouped_design` for bounded shared-design optimization over
+  grouped task/control candidates, including scheduled top-k reduction and
+  optional trust regions around sampled designs.
+- Adds solver-independent experimental design utilities to the Newton
+  integration (`physicsnemo.experimental.integrations.newton`, in the
+  `design_space` module): named linear/log/integer variables,
+  normalized/physical transforms, Sobol sampling, stable schema fingerprints,
+  and composable similarity and smoothness constraints. Newton grouped-design
+  optimization accepts these design spaces directly.
+- Adds reusable Newton rigid-geometry specifications backed by PhysicsNeMo
+  meshes, including compound primitives, mesh collision policies, bounds,
+  mass estimation, area-weighted point-cloud sampling, and cache fingerprints.
+- Adds fixed-size measure-weighted sampling over PhysicsNeMo meshes.
 - Adds `TrainedNeRDModel.compile_for_inference()` for reusable, checkpoint-safe
   `torch.compile` acceleration of NeRD rollouts and live Newton deployment.
 - Adds the public `examples/newton/` suite with complete training, evaluation,
   figures, videos, and documentation: a differentiable ball surrogate trained
-  from Warp adjoints, MPM nozzle inverse design using Newton as an active-learning
-  oracle, a recreation of the NeRD Cartpole experiment, and an entity-aware NeRD
-  model replacing the contact-rich VBD solve for an RJ45 cable.
+  from Warp adjoints, offline neural geometry co-design of an articulated gripper,
+  MPM nozzle inverse design using Newton as an active-learning oracle, a
+  recreation of the NeRD Cartpole experiment, and an entity-aware NeRD model
+  replacing the contact-rich VBD solve for an RJ45 cable.
 - Adds beginner-oriented Newton integration documentation explaining Newton
   physics state and solvers, PhysicsNeMo's role beyond plain PyTorch, NeRD
   learned dynamics, distributed execution, and the end-to-end path from

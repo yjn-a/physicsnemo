@@ -42,14 +42,14 @@ temporally averaged passive-motion metric, alongside stability and one-step
 prediction diagnostics.
 
 The example declares only the physics-specific pieces (the scene, the random
-initial-state and torque sampling). Torque is this experiment's inputs
-signal, not an integration requirement: the reusable fit API accepts arbitrary
-inputs/control features or autonomous dynamics. The joint layout,
+initial-state and cart-force sampling). The cart force is this experiment's
+inputs signal, not an integration requirement: the reusable fit API accepts
+arbitrary inputs/control features or autonomous dynamics. The joint layout,
 relative-delta prediction, teacher harvest, trainer, and learned-step deployment live in
 :mod:`physicsnemo.experimental.integrations.newton`.
 
-Run (point PYTHONPATH at a Newton checkout):
-    PYTHONPATH=/path/to/newton uv run python \
+Run from the PhysicsNeMo repository root:
+    uv run python \
         examples/newton/nerd/example_cartpole_nerd.py
 """
 
@@ -67,6 +67,7 @@ import torch
 
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.experimental.integrations.newton import (
+    NeRDControlInput,
     NeRDProblem,
     NeRDTrainingConfig,
     NewtonEnv,
@@ -154,9 +155,11 @@ def sample_init(cart_band: float = 1.0, velocity: float = 1.0):
     return sampler
 
 
-def sample_torque(scale: float):
-    """Sampler of random per-frame cart torques (the pole is unactuated), uniform
-    in ``[-scale, scale]`` N, matching the reference white-noise actuation."""
+def sample_force(scale: float):
+    """Sampler of random per-frame cart forces (the pole is unactuated), uniform
+    in ``[-scale, scale]`` N, matching the reference white-noise actuation. The
+    cart rides a prismatic (translational) joint, so its generalized force is a
+    linear force in newtons rather than a torque."""
 
     def sampler(
         rng: np.random.Generator, world_count: int, frame: int, layout
@@ -214,11 +217,15 @@ def cartpole_problem(
     *,
     cart_band: float = 1.0,
     init_velocity: float = 1.0,
-    torque_scale: float = 1500.0,
+    force_scale: float = 1500.0,
     fixed_init: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> NeRDProblem:
     """Declare only the Cartpole-specific reset and force policy."""
     codec = NeRDJointStateCodec(scene.model, robot_centric=False)
+    control_input = NeRDControlInput(
+        "joint_f",
+        per_world_shape=(codec.layout.dof_qd,),
+    )
     env = NewtonEnv.from_model(
         scene.model,
         solver=scene.solver,
@@ -244,23 +251,14 @@ def cartpole_problem(
     ) -> np.ndarray:
         if fixed_init is not None:
             return np.zeros((batch_size, codec.layout.dof_qd), dtype=np.float32)
-        return sample_torque(torque_scale)(rng, batch_size, frame, codec.layout)
-
-    def apply_inputs(
-        environment: NewtonEnv,
-        inputs: torch.Tensor,
-        frame: int,
-        substep: int,
-    ) -> None:
-        del frame, substep
-        field_to_torch(environment.control.joint_f).copy_(inputs.reshape(-1))
+        return sample_force(force_scale)(rng, batch_size, frame, codec.layout)
 
     return NeRDProblem.from_env(
         env,
         state_codec=codec,
         randomize=reset,
         sample_inputs=sample_inputs,
-        apply_inputs=apply_inputs,
+        apply_inputs=control_input.apply,
         name="Cartpole",
     )
 
@@ -320,14 +318,24 @@ def evaluate_cartpole(
     """Evaluate the paper metric without a Cartpole-specific library API."""
     torch_device = torch.device(device)
     problem = cartpole_problem(scene, fixed_init=(init_q, init_qd))
-    problem.reset(np.random.default_rng(0))
-    states = [problem.codec.read(problem.get_state()).to(torch_device)]
     inputs = torch.zeros(
         problem.batch_size,
         max(horizons),
         problem.codec.layout.dof_qd,
         device=torch_device,
     )
+    warmup_frames = min(3, max(horizons))
+
+    # Untimed teacher warmup so the timed loop excludes the analytical solver's
+    # one-time setup cost. The fixed init makes reset deterministic, so this does
+    # not affect the trajectory the timed loop records.
+    problem.reset(np.random.default_rng(0))
+    for frame in range(warmup_frames):
+        problem.advance(inputs[:, frame], frame)
+    _sync(torch_device)
+
+    problem.reset(np.random.default_rng(0))
+    states = [problem.codec.read(problem.get_state()).to(torch_device)]
     _sync(torch_device)
     start = time.perf_counter()
     for frame in range(max(horizons)):
@@ -337,6 +345,10 @@ def evaluate_cartpole(
     teacher_step_ms = (time.perf_counter() - start) * 1000.0 / max(horizons)
     teacher = torch.stack(states, dim=1)
 
+    # Untimed NeRD warmup so the per-step latency excludes the one-time eager
+    # model build / device move and CUDA initialization.
+    with torch.inference_mode():
+        trained.rollout(teacher[:, 0], inputs[:, :warmup_frames], device=device)
     _sync(torch_device)
     start = time.perf_counter()
     prediction = trained.rollout(teacher[:, 0], inputs, device=device)
@@ -441,12 +453,12 @@ def run(args: argparse.Namespace) -> str:
         scene,
         cart_band=args.cart_band,
         init_velocity=args.init_velocity,
-        torque_scale=args.torque_scale,
+        force_scale=args.force_scale,
     )
     nerd = fit_nerd(
         problem,
         num_trajectories=args.num_trajectories,
-        num_frames=args.num_frames,
+        steps=args.steps,
         config=_config(args),
         dynamics_model=dynamics_model,
         model_kwargs=model_kwargs,
@@ -584,7 +596,7 @@ def _apply_smoke(args: argparse.Namespace) -> argparse.Namespace:
     """Shrink everything for a fast end-to-end check."""
     args.num_worlds = 64
     args.num_trajectories = 64
-    args.num_frames = 40
+    args.steps = 40
     args.epochs = 3
     args.steps_per_epoch = 20
     args.n_layer = 2
@@ -598,10 +610,10 @@ def _apply_paper(args: argparse.Namespace) -> argparse.Namespace:
     """Apply the paper data scale and Cartpole training/evaluation budget."""
     args.num_worlds = 2048
     args.num_trajectories = 10_000
-    args.num_frames = 100
+    args.steps = 100
     args.cart_band = 1.0
     args.init_velocity = 1.0
-    args.torque_scale = 1500.0
+    args.force_scale = 1500.0
     args.epochs = 1000
     args.steps_per_epoch = 5000
     args.batch_size = 512
@@ -635,10 +647,18 @@ def parse_args() -> argparse.Namespace:
         default=10_000,
         help="global teacher trajectory count, divided across ranks",
     )
-    parser.add_argument("--num-frames", type=int, default=100)
+    parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--cart-band", type=float, default=1.0)
     parser.add_argument("--init-velocity", type=float, default=1.0)
-    parser.add_argument("--torque-scale", type=float, default=1500.0)
+    parser.add_argument(
+        "--force-scale",
+        "--torque-scale",
+        dest="force_scale",
+        type=float,
+        default=1500.0,
+        help="cart prismatic-joint force scale in newtons (--torque-scale is a "
+        "deprecated alias)",
+    )
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument(
         "--steps-per-epoch",

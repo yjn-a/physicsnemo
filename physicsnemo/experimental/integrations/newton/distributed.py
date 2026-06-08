@@ -24,7 +24,7 @@ teacher harvesting, global normalization statistics, and DDP.
 
 The public helpers make the common multi-rank pattern ergonomic and correct.
 Internal helpers centralize the PhysicsNeMo distributed policy used by the NeRD
-trainers. They read :class:`~physicsnemo.distributed.DistributedManager`
+trainers. They read ``physicsnemo.distributed.DistributedManager``
 (PhysicsNeMo's standard distributed entry point) without requiring it: when no
 manager is initialized they behave like a single process.
 
@@ -51,14 +51,21 @@ def resolve_device(device: str | torch.device | None = None) -> torch.device:
     """Resolve a requested device against PhysicsNeMo's distributed runtime.
 
     During a distributed run, the active rank-local device takes precedence so
-    each process builds Newton and its model on the correct accelerator.
-    Otherwise an explicitly requested ``device`` is honored, falling back to
-    :func:`torch.get_default_device`. Pass the returned device to both Newton
-    and the learned model.
+    each process builds Newton and its model on the correct accelerator. An
+    explicitly requested ``device`` is otherwise honored. When ``device`` is
+    ``None`` and a manager is initialized (even as a single process with no
+    process group), its reported device is used so the result matches
+    ``DistributedManager.device`` rather than silently diverging from it;
+    absent any manager this falls back to ``torch.get_default_device``. Pass
+    the returned device to both Newton and the learned model.
     """
     if DistributedManager.is_initialized() and DistributedManager().distributed:
         return DistributedManager().device
-    return torch.device(device) if device is not None else torch.get_default_device()
+    if device is not None:
+        return torch.device(device)
+    if DistributedManager.is_initialized():
+        return DistributedManager().device
+    return torch.get_default_device()
 
 
 def is_main_process() -> bool:
@@ -94,8 +101,6 @@ def _all_reduce(
 
 def _distribute_model(
     model: torch.nn.Module,
-    *,
-    static_graph: bool = True,
 ) -> torch.nn.Module:
     """Wrap ``model`` using PhysicsNeMo's active DDP policy when distributed."""
     if not DistributedManager.is_initialized():
@@ -112,5 +117,5 @@ def _distribute_model(
         broadcast_buffers=manager.broadcast_buffers,
         find_unused_parameters=manager.find_unused_parameters,
         gradient_as_bucket_view=True,
-        static_graph=static_graph,
+        static_graph=True,
     )

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from collections.abc import Mapping
 from typing import Any
 
@@ -39,7 +40,7 @@ def load_example_scene(
 
     Newton example classes take ``(viewer, args)`` and capture their own
     forward/backward CUDA graph in ``__init__``. We pass the shipped no-op
-    :class:`newton.viewer.ViewerNull` and skip that capture (we drive our own
+    ``newton.viewer.ViewerNull`` and skip that capture (we drive our own
     rollouts), so the scene becomes a reusable source of ``model``/``solver``.
 
     Args:
@@ -60,7 +61,10 @@ def load_example_scene(
     device = resolve_device(device)
 
     class HeadlessExample(example_cls):
+        """Example subclass that disables scene-owned graph capture."""
+
         def capture(self) -> None:
+            """Leave graph execution to the PhysicsNeMo rollout driver."""
             self.graph = None
 
     if args is None:
@@ -71,7 +75,10 @@ def load_example_scene(
             else argparse.Namespace()
         )
     else:
-        args = argparse.Namespace(**vars(args))
+        # Deep-copy so the caller's namespace (including any nested mutable
+        # values) is fully isolated from our mutations below and from in-place
+        # changes a Newton Example might make during construction.
+        args = copy.deepcopy(args)
     args.verbose = verbose
     for name, value in dict(arg_overrides or {}).items():
         setattr(args, name, value)

@@ -25,25 +25,29 @@ The benchmark uses a fixed, independently seeded set of reachable long-range
 held-out targets and compares three proposal/refinement methods:
 
 * ``Newton cold start``: refine the nominal launch.
-* ``Newton multi-start``: forward-screen a few unoptimized Sobol starts, then
-  refine the best real-physics candidate.
+* ``Newton multi-start``: forward-screen the nominal launch plus a few unoptimized
+  Sobol starts, then refine the best full-Newton candidate.
 * ``BPTT branch``: optimize many Sobol starts together through the frozen
-  surrogate, forward-screen the best few, then refine the best real candidate.
+  surrogate, forward-screen the best few, then refine the best full-Newton candidate.
 
 All branches receive the same number of differentiable Newton refinement
 rollouts. Screening uses cheaper forward-only Newton rollouts and is reported
 separately. The public ``BPTT + Newton`` result is safeguarded: it returns the
-better real-physics result from the cold and BPTT branches, so it cannot regress
+better full-Newton result from the cold and BPTT branches, so it cannot regress
 relative to cold Newton. The target set is fixed before any optimizer runs and is
 selected only by geometric distance from the nominal launch endpoint.
 
-Run (point ``PYTHONPATH`` at a Newton checkout):
-    PYTHONPATH=/path/to/newton python examples/newton/diffsim/analyze_diffsim_optimizers.py
+Run from the PhysicsNeMo repository root:
+    uv run python examples/newton/diffsim/analyze_diffsim_optimizers.py
 """
 
 from __future__ import annotations
 
 import argparse
+import platform
+import shutil
+import subprocess
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import example_diffsim_ball_surrogate_bptt as ball_mod
@@ -67,9 +71,7 @@ def _screen_candidates_in_newton(score_fn, candidates: np.ndarray) -> dict:
     screen_losses = np.asarray([score_fn(candidate) for candidate in candidates])
     return {
         "best_params": candidates[int(np.argmin(screen_losses))],
-        "best_loss": float(screen_losses.min()),
         "forward_screen_evals": len(candidates),
-        "candidates": len(candidates),
         "screen_losses": screen_losses.tolist(),
     }
 
@@ -88,6 +90,86 @@ def harvest_solver_rollouts(args: argparse.Namespace) -> int:
     return 2 * (args.samples + args.val_samples)
 
 
+def _runtime_provenance(args: argparse.Namespace) -> dict[str, str | bool]:
+    """Return enough runtime metadata to interpret recorded benchmark timings."""
+
+    def package_version(name: str) -> str:
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            return "unknown"
+
+    if torch.cuda.is_available():
+        gpu_names = sorted(
+            {
+                torch.cuda.get_device_name(index)
+                for index in range(torch.cuda.device_count())
+            }
+        )
+        gpu = ", ".join(gpu_names)
+    else:
+        gpu = "none"
+
+    root = Path(__file__).resolve().parents[3]
+    git = shutil.which("git")
+    try:
+        if git is None:
+            raise OSError("git executable not found")
+        commit = subprocess.run(  # noqa: S603
+            [git, "rev-parse", "HEAD"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        dirty = (
+            subprocess.run(  # noqa: S603
+                [git, "status", "--porcelain"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            != ""
+        )
+    except (OSError, subprocess.CalledProcessError):
+        commit, dirty = "unknown", True
+
+    return {
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "cuda_runtime": str(torch.version.cuda or "none"),
+        "newton": package_version("newton"),
+        "warp": package_version("warp-lang"),
+        "gpu": gpu,
+        "newton_device": str(args.newton_device),
+        "torch_device": str(args.torch_device),
+        "git_commit": commit,
+        "git_dirty": dirty,
+    }
+
+
+def _select_benchmark_targets(
+    env: NewtonEnv,
+    args: argparse.Namespace,
+    nominal_endpoint: np.ndarray,
+) -> tuple[list[np.ndarray], int]:
+    """Select the full independently seeded target set before optimization."""
+
+    rng = np.random.default_rng(args.seed + 950_000)
+    targets: list[np.ndarray] = []
+    attempts = 0
+    while len(targets) < args.benchmark_targets:
+        target = ball_mod.reachable_target(env, rng, args.steps)
+        attempts += 1
+        if attempts > 1000:
+            raise RuntimeError("could not sample enough long-range benchmark targets")
+        if np.linalg.norm(target - nominal_endpoint) >= args.min_nominal_miss:
+            targets.append(target)
+    return targets, attempts
+
+
 def _benchmark_target(
     env: NewtonEnv,
     surrogate,
@@ -101,9 +183,13 @@ def _benchmark_target(
     loss_fn = ball_mod.ball_loss_fn(env, target)
     score_fn = ball_mod.newton_loss_for_target(env, target, args)
     batch = ball_mod.single_target_batch(held_out, target)
+    initial_candidates = ball_mod.feasible_sobol_launches(
+        args.surrogate_starts, seed=args.seed + 960_000 + index
+    )
     plan = surrogate.optimize_multistart(
         batch,
         starts=args.surrogate_starts,
+        initial_params=initial_candidates,
         steps=args.surrogate_steps,
         lr=args.surrogate_lr,
         seed=args.seed + 960_000 + index,
@@ -113,11 +199,9 @@ def _benchmark_target(
     bptt_candidates = np.asarray(plan["candidate_best_params"], np.float32)[
         order[: args.screened_candidates]
     ]
-    # A strong solver-only baseline gets the same screening/refinement structure
-    # and the same learned design distribution, but no BPTT optimization/ranking.
-    newton_multistart_candidates = np.asarray(
-        plan["candidate_initial_params"], np.float32
-    )[: args.screened_candidates]
+    # The solver-only baseline receives the same feasible initial candidates and
+    # screening/refinement structure, but no BPTT optimization or ranking.
+    newton_multistart_candidates = initial_candidates[: args.screened_candidates]
 
     bptt_screen = _screen_candidates_in_newton(score_fn, bptt_candidates)
     newton_multistart_screen = _screen_candidates_in_newton(
@@ -133,7 +217,7 @@ def _benchmark_target(
         field="particle_qd",
         optimization_steps=args.refine_steps,
         lr=args.newton_lr,
-        rollout_steps=args.horizon,
+        steps=args.steps,
     )
     cold_branch, bptt_branch = safeguarded["runs"]
     newton_multistart = optimize_field_in_newton(
@@ -143,7 +227,7 @@ def _benchmark_target(
         initial=newton_multistart_screen["best_params"],
         optimization_steps=args.refine_steps,
         lr=args.newton_lr,
-        rollout_steps=args.horizon,
+        steps=args.steps,
     )
     tape_budget = int(cold_branch["solver_evals"])
     if (
@@ -152,15 +236,11 @@ def _benchmark_target(
     ):
         raise RuntimeError("refinement branches spent different tape-rollout budgets")
 
-    # The best surrogate proposal is the first screened candidate, so reuse its
-    # real Newton score instead of spending an unreported duplicate rollout.
-    surrogate_miss = float(np.sqrt(max(bptt_screen["screen_losses"][0], 0.0)))
     bptt_miss = _miss(bptt_branch)
     cold_miss = _miss(cold_branch)
     record = {
         "index": index,
         "target": target.tolist(),
-        "surrogate_only_miss": surrogate_miss,
         "bptt_branch_miss": bptt_miss,
         "safeguarded_bptt_miss": _miss(safeguarded),
         "safeguard_selected": "bptt" if safeguarded["best_index"] == 1 else "cold",
@@ -168,7 +248,10 @@ def _benchmark_target(
         "newton_cold_miss": cold_miss,
         "tape_budget": tape_budget,
         "safeguarded_serial_tape_evals": int(safeguarded["solver_evals"]),
-        "screen_evals": int(bptt_screen["forward_screen_evals"]),
+        "bptt_screen_evals": int(bptt_screen["forward_screen_evals"]),
+        "newton_multistart_screen_evals": int(
+            newton_multistart_screen["forward_screen_evals"]
+        ),
         "bptt_opt_ms": float(plan["opt_ms"]),
         "newton_tape_ms_per_eval": float(
             cold_branch["total_ms"] / cold_branch["solver_evals"]
@@ -201,23 +284,15 @@ def run(args: argparse.Namespace) -> dict:
     env = ball_mod.make_env(args)
     surrogate, _train, held_out, _fit, evaluation = ball_mod.build_surrogate(env, args)
 
-    # This seed is independent of train, validation, and the main example's
-    # generalization set. Targets are fixed before any optimizer runs.
-    rng = np.random.default_rng(args.seed + 950_000)
     nominal_endpoint = ball_mod.newton_final_position(
-        env, ball_mod.LAUNCH_MEAN, args.horizon
+        env, ball_mod.LAUNCH_MEAN, args.steps
+    )
+    targets, target_generation_rollouts = _select_benchmark_targets(
+        env, args, nominal_endpoint
     )
     records: list[dict] = []
     representative = None
-    attempts = 0
-    while len(records) < args.benchmark_targets:
-        target = ball_mod.reachable_target(env, rng, args.horizon)
-        attempts += 1
-        if attempts > 1000:
-            raise RuntimeError("could not sample enough long-range benchmark targets")
-        if np.linalg.norm(target - nominal_endpoint) < args.min_nominal_miss:
-            continue
-        index = len(records)
+    for index, target in enumerate(targets):
         record, details = _benchmark_target(
             env, surrogate, held_out, target, args, index
         )
@@ -230,7 +305,6 @@ def run(args: argparse.Namespace) -> dict:
     safeguarded = _summary(records, "safeguarded_bptt_miss")
     multistart = _summary(records, "newton_multistart_miss")
     cold = _summary(records, "newton_cold_miss")
-    surrogate_only = _summary(records, "surrogate_only_miss")
     bptt["wins_vs_cold"] = int(
         np.sum(np.asarray(bptt["misses"]) < np.asarray(cold["misses"]))
     )
@@ -246,7 +320,8 @@ def run(args: argparse.Namespace) -> dict:
     newton_tape_ms = float(
         np.mean([record["newton_tape_ms_per_eval"] for record in records])
     )
-    surrogate_grad_ms = float(evaluation["surrogate_grad_ms"])
+    surrogate_grad_ms = float(evaluation["surrogate_grad_ms_per_sample"])
+    surrogate_grad_batch_size = int(evaluation["surrogate_grad_batch_size"])
     bptt_proposal_ms = float(np.mean([record["bptt_opt_ms"] for record in records]))
     serial_newton_proposal_ms = (
         newton_tape_ms * args.surrogate_starts * args.surrogate_steps
@@ -258,26 +333,32 @@ def run(args: argparse.Namespace) -> dict:
         "safeguarded_serial_tape_evals": int(
             records[0]["safeguarded_serial_tape_evals"]
         ),
-        "screen_evals": int(records[0]["screen_evals"]),
+        "bptt_screen_evals": int(records[0]["bptt_screen_evals"]),
+        "newton_multistart_screen_evals": int(
+            records[0]["newton_multistart_screen_evals"]
+        ),
         "surrogate_starts": int(args.surrogate_starts),
         "screened_candidates": int(args.screened_candidates),
         "min_nominal_miss": float(args.min_nominal_miss),
-        "horizon": int(args.horizon),
+        "steps": int(args.steps),
         "newton_tape_ms_per_eval": newton_tape_ms,
         "surrogate_grad_ms_per_candidate": surrogate_grad_ms,
-        "gradient_eval_speedup": newton_tape_ms / surrogate_grad_ms,
+        "surrogate_grad_batch_size": surrogate_grad_batch_size,
+        "amortized_gradient_throughput_ratio": newton_tape_ms / surrogate_grad_ms,
         "bptt_proposal_ms": bptt_proposal_ms,
         "serial_newton_proposal_ms_estimate": serial_newton_proposal_ms,
         "proposal_search_speedup_estimate": serial_newton_proposal_ms
         / bptt_proposal_ms,
         "surrogate_steps": int(args.surrogate_steps),
         "harvest_solver_rollouts": harvest_solver_rollouts(args),
+        "nominal_endpoint_rollouts": 1,
+        "target_generation_rollouts": target_generation_rollouts,
+        "provenance": _runtime_provenance(args),
         "records": records,
         "bptt_branch": bptt,
         "safeguarded_bptt": safeguarded,
         "newton_multistart": multistart,
         "newton_cold": cold,
-        "surrogate_only": surrogate_only,
         "_representative": representative,
     }
 
@@ -321,12 +402,12 @@ def plot_bptt_benchmark(results: dict, path: Path) -> None:
         [record["task_loss"] for record in history],
         color=GREEN,
         lw=2.5,
-        label="best start",
+        label="pointwise best candidate",
     )
     ax_bptt.set(
-        title=f"BPTT through {results['horizon']} learned dynamics steps",
+        title=f"BPTT through {results['steps']} learned dynamics steps",
         xlabel="surrogate-gradient step (no Newton rollout)",
-        ylabel="surrogate terminal target loss",
+        ylabel="surrogate terminal objective [m²]",
         yscale="log",
     )
     ax_bptt.legend(frameon=False)
@@ -380,7 +461,7 @@ def plot_bptt_benchmark(results: dict, path: Path) -> None:
             f"{results['tape_budget']} Newton tape rollouts"
         ),
         xlabel="fixed held-out target index",
-        ylabel="final real Newton miss",
+        ylabel="final Newton miss distance [m]",
         yscale="log",
     )
     ax_targets.set_xticks(target_index)
@@ -436,7 +517,7 @@ def plot_safeguarded_bptt(results: dict, path: Path) -> None:
     ax_curve.set(
         title="First fixed held-out target (not selected by result)",
         xlabel="real Newton solver evaluations",
-        ylabel="best real Newton objective (squared miss)",
+        ylabel="best Newton squared-distance objective [m²]",
         yscale="log",
     )
     ax_curve.legend(frameon=False)
@@ -458,8 +539,8 @@ def plot_safeguarded_bptt(results: dict, path: Path) -> None:
     )
     ax_summary.bar_label(bars, fmt="%.3g", padding=4, fontweight="bold")
     ax_summary.set(
-        title=f"Mean real miss across {results['benchmark_targets']} fixed targets",
-        ylabel="mean real Newton miss",
+        title=f"Mean miss distance across {results['benchmark_targets']} fixed targets",
+        ylabel="mean Newton miss distance [m]",
         yscale="log",
     )
     ax_summary.set_xticks(np.arange(4))
@@ -471,11 +552,11 @@ def plot_safeguarded_bptt(results: dict, path: Path) -> None:
     fig.text(
         0.5,
         0.005,
-        f"{results['surrogate_starts']} starts are optimized together through the "
-        f"surrogate; each branch gets {results['tape_budget']} Newton tape rollouts "
-        f"after {results['screen_evals']} forward-only screens; the safeguard returns "
-        f"the better cold/BPTT branch ({results['safeguarded_serial_tape_evals']} "
-        "tape rollouts if run serially)",
+        f"{results['surrogate_starts']} feasible starts are optimized together through "
+        f"the surrogate; each refinement branch gets {results['tape_budget']} Newton "
+        f"tape rollouts, proposal branches use {results['bptt_screen_evals']} "
+        f"forward-only screens, and the serial safeguard spends "
+        f"{results['safeguarded_serial_tape_evals']} tape rollouts",
         ha="center",
         fontsize=10.5,
         color=SLATE,
@@ -486,12 +567,12 @@ def plot_safeguarded_bptt(results: dict, path: Path) -> None:
 
 
 def plot_speedup(results: dict, path: Path) -> None:
-    """Report gradient latency, proposal-search speedup, and safeguard cost."""
+    """Report gradient throughput, proposal-search speedup, and safeguard cost."""
 
     plt.switch_backend("Agg")
     fig, axes = plt.subplots(1, 3, figsize=(15.2, 5.2))
     fig.suptitle(
-        "Newton ball: measured BPTT speedups and explicit safeguard cost",
+        "Newton ball: measured batched BPTT throughput and solver cost",
         fontsize=15,
         fontweight="bold",
     )
@@ -501,7 +582,10 @@ def plot_speedup(results: dict, path: Path) -> None:
         results["surrogate_grad_ms_per_candidate"],
     ]
     bars = axes[0].bar(
-        ["Newton tape\nrollout", "surrogate gradient\nper candidate"],
+        [
+            "Newton tape\nrollout",
+            "amortized surrogate gradient\nper candidate",
+        ],
         gradient_ms,
         color=[SLATE, GREEN],
         width=0.65,
@@ -510,7 +594,7 @@ def plot_speedup(results: dict, path: Path) -> None:
     axes[0].text(
         0.96,
         0.82,
-        f"{results['gradient_eval_speedup']:.1f}x faster",
+        f"{results['amortized_gradient_throughput_ratio']:.1f}x throughput ratio",
         transform=axes[0].transAxes,
         ha="right",
         va="top",
@@ -519,8 +603,11 @@ def plot_speedup(results: dict, path: Path) -> None:
         bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.85, "pad": 2},
     )
     axes[0].set(
-        title="One design gradient",
-        ylabel="measured latency [ms]",
+        title=(
+            "Gradient cost per candidate "
+            f"(surrogate batch={results['surrogate_grad_batch_size']})"
+        ),
+        ylabel="measured/amortized time [ms]",
         yscale="log",
     )
 
@@ -538,7 +625,7 @@ def plot_speedup(results: dict, path: Path) -> None:
     axes[1].text(
         0.96,
         0.82,
-        f"{results['proposal_search_speedup_estimate']:.1f}x faster",
+        f"{results['proposal_search_speedup_estimate']:.1f}x estimated work ratio",
         transform=axes[1].transAxes,
         ha="right",
         va="top",
@@ -563,7 +650,9 @@ def plot_speedup(results: dict, path: Path) -> None:
             results["safeguarded_serial_tape_evals"],
         ]
     )
-    screens = np.asarray([0, results["screen_evals"], results["screen_evals"]])
+    screens = np.asarray(
+        [0, results["bptt_screen_evals"], results["bptt_screen_evals"]]
+    )
     axes[2].bar(labels, tape, color=[SLATE, BLUE, GREEN], label="Newton tape")
     axes[2].bar(
         labels,
@@ -591,8 +680,9 @@ def plot_speedup(results: dict, path: Path) -> None:
     fig.text(
         0.5,
         0.005,
-        "Serial Newton proposal-search time is estimated from the measured mean "
-        "tape-rollout latency; BPTT time is measured end to end.",
+        "Serial Newton proposal-search time is estimated from mean tape-rollout "
+        "latency; BPTT is measured end to end. One-time teacher harvest: "
+        f"{results['harvest_solver_rollouts']} Newton rollouts.",
         ha="center",
         fontsize=10.5,
         color=SLATE,
@@ -605,25 +695,26 @@ def plot_speedup(results: dict, path: Path) -> None:
 def _format_report(results: dict) -> str:
     bptt = results["bptt_branch"]
     safeguarded = results["safeguarded_bptt"]
-    random = results["newton_multistart"]
+    multistart = results["newton_multistart"]
     cold = results["newton_cold"]
+    provenance = results["provenance"]
     return (
         "# Ball safeguarded BPTT benchmark\n\n"
         f"The target-conditioned surrogate backpropagates through "
-        f"{results['horizon']} learned dynamics steps and optimizes "
-        f"{results['surrogate_starts']} launch starts in one batch. The best "
+        f"{results['steps']} learned dynamics steps and optimizes "
+        f"{results['surrogate_starts']} feasible launch starts in one batch. The best "
         f"{results['screened_candidates']} proposals are screened in Newton and "
-        f"the best real candidate is refined. Every branch receives "
+        f"the best full-simulation candidate is refined. Every refinement branch receives "
         f"{results['tape_budget']} differentiable Newton refinement rollouts; "
-        f"proposal branches additionally spend {results['screen_evals']} cheaper "
+        f"proposal branches additionally spend {results['bptt_screen_evals']} cheaper "
         f"forward-only screens. Targets begin at least "
         f"{results['min_nominal_miss']:.3g} m from the nominal endpoint.\n\n"
-        "| method | mean miss | median miss | max miss |\n"
+        "| method | mean miss [m] | median miss [m] | max miss [m] |\n"
         "| --- | ---: | ---: | ---: |\n"
         f"| Newton cold start | {cold['mean_miss']:.4g} | "
         f"{cold['median_miss']:.4g} | {cold['max_miss']:.4g} |\n"
-        f"| Newton multi-start | {random['mean_miss']:.4g} | "
-        f"{random['median_miss']:.4g} | {random['max_miss']:.4g} |\n"
+        f"| Newton multi-start | {multistart['mean_miss']:.4g} | "
+        f"{multistart['median_miss']:.4g} | {multistart['max_miss']:.4g} |\n"
         f"| BPTT proposals + Newton | {bptt['mean_miss']:.4g} | "
         f"{bptt['median_miss']:.4g} | {bptt['max_miss']:.4g} |\n"
         f"| safeguarded BPTT + Newton | {safeguarded['mean_miss']:.4g} | "
@@ -632,7 +723,7 @@ def _format_report(results: dict) -> str:
         f"{bptt['wins_vs_cold']}/{results['benchmark_targets']} fixed held-out "
         f"targets and against Newton multi-start on "
         f"{bptt['wins_vs_newton_multistart']}/{results['benchmark_targets']}. "
-        f"The safeguarded result is the better real-physics result from the cold "
+        f"The safeguarded result is the better full-Newton result from the cold "
         f"and BPTT branches, so it wins on {safeguarded['wins_vs_cold']} targets "
         f"and ties on {safeguarded['ties_vs_cold']}; it cannot be worse. The "
         f"safeguard spends {results['safeguarded_serial_tape_evals']} tape rollouts "
@@ -641,21 +732,37 @@ def _format_report(results: dict) -> str:
         "| measurement | value |\n"
         "| --- | ---: |\n"
         f"| mean Newton tape rollout | {results['newton_tape_ms_per_eval']:.4g} ms |\n"
-        f"| surrogate gradient per candidate | "
+        f"| amortized surrogate gradient per candidate "
+        f"(batch {results['surrogate_grad_batch_size']}) | "
         f"{results['surrogate_grad_ms_per_candidate']:.4g} ms |\n"
-        f"| measured per-gradient speedup | "
-        f"{results['gradient_eval_speedup']:.4g}x |\n"
+        f"| measured amortized gradient-throughput ratio | "
+        f"{results['amortized_gradient_throughput_ratio']:.4g}x |\n"
         f"| measured batched BPTT proposal search | "
         f"{results['bptt_proposal_ms'] / 1000.0:.4g} s |\n"
         f"| estimated serial Newton tape proposal search | "
         f"{results['serial_newton_proposal_ms_estimate'] / 1000.0:.4g} s |\n"
-        f"| estimated proposal-search speedup | "
+        f"| estimated serial-work / measured-BPTT ratio | "
         f"{results['proposal_search_speedup_estimate']:.4g}x |\n"
         f"| cold/BPTT branch tape rollouts | {results['tape_budget']} each |\n"
         f"| safeguarded serial tape rollouts | "
         f"{results['safeguarded_serial_tape_evals']} |\n\n"
         f"One-time teacher harvest: {results['harvest_solver_rollouts']} Newton "
-        "rollouts.\n"
+        "rollouts. Benchmark target setup: "
+        f"{results['nominal_endpoint_rollouts']} nominal-endpoint rollout plus "
+        f"{results['target_generation_rollouts']} reachable-target rollouts.\n\n"
+        "## Runtime provenance\n\n"
+        "| field | value |\n"
+        "| --- | --- |\n"
+        f"| GPU | {provenance['gpu']} |\n"
+        f"| Newton / Warp | {provenance['newton']} / {provenance['warp']} |\n"
+        f"| PyTorch / CUDA runtime | {provenance['torch']} / "
+        f"{provenance['cuda_runtime']} |\n"
+        f"| Python | {provenance['python']} |\n"
+        f"| Newton / Torch device | {provenance['newton_device']} / "
+        f"{provenance['torch_device']} |\n"
+        f"| Git commit | `{provenance['git_commit']}` "
+        f"({'dirty' if provenance['git_dirty'] else 'clean'}) |\n"
+        f"| Platform | {provenance['platform']} |\n"
     )
 
 
@@ -669,7 +776,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--samples", type=int, default=128)
     parser.add_argument("--val-samples", type=int, default=32)
     parser.add_argument("--epochs", type=int, default=600)
-    parser.add_argument("--horizon", type=int, default=36)
+    parser.add_argument("--steps", type=int, default=36)
     parser.add_argument("--substeps", type=int, default=None)
     parser.add_argument("--hidden-dim", type=int, default=192)
     parser.add_argument("--depth", type=int, default=4)
@@ -677,10 +784,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-nominal-miss", type=float, default=1.0)
     parser.add_argument("--surrogate-steps", type=int, default=120)
     parser.add_argument("--surrogate-starts", type=int, default=64)
-    parser.add_argument("--surrogate-lr", type=float, default=8.0e-2)
+    parser.add_argument("--surrogate-lr", type=float, default=ball_mod.BPTT_LR)
     parser.add_argument("--screened-candidates", type=int, default=4)
-    parser.add_argument("--refine-steps", type=int, default=19)
-    parser.add_argument("--newton-lr", type=float, default=5.0e-2)
+    parser.add_argument(
+        "--refine-steps", type=int, default=ball_mod.NEWTON_REFINE_STEPS
+    )
+    parser.add_argument("--newton-lr", type=float, default=ball_mod.NEWTON_REFINE_LR)
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--newton-device", default="cpu")
     parser.add_argument("--torch-device", default="cpu")
@@ -696,7 +805,9 @@ def parse_args() -> argparse.Namespace:
     if args.refine_steps < 0:
         parser.error("--refine-steps must be non-negative")
     if args.output_dir is None:
-        args.output_dir = Path(__file__).parent / "outputs" / "ball"
+        args.output_dir = (
+            Path(__file__).resolve().parents[3] / "docs" / "img" / "newton"
+        )
     return args
 
 

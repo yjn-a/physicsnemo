@@ -25,15 +25,15 @@ early or drifting past it (the frictionless ball never settles).
 The target is held out from training: the surrogate is target-conditioned and was
 fit on a distribution of reachable targets, so it proposes a launch for a brand
 new target without a solver in its BPTT loop. Newton then refines both the cold
-and BPTT starts and keeps the better real result. The surrogate is a GRADIENT
-surrogate, not a forward world-model, so this renders the real Newton physics.
+and BPTT starts and keeps the better full-simulation result. The surrogate is a
+gradient surrogate, not a replacement for the rendered Newton rollout.
 
 The camera is derived analytically (look-at -> pitch/yaw for a Z-up scene) to
 frame the whole trajectory together with the target. GIFs are assembled with PIL
 because imageio is not in the Newton venv.
 
-Run (point PYTHONPATH at a Newton checkout):
-    PYTHONPATH=/path/to/newton python examples/newton/diffsim/render_diffsim_rollout.py
+Run from the PhysicsNeMo repository root:
+    uv run python examples/newton/diffsim/render_diffsim_rollout.py
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ def _build_ball(args):
     and fit on a distribution of reachable targets, so optimizing a launch for
     this brand new target costs no solver rollouts inside the BPTT loop. Newton
     fully refines both the nominal cold start and the BPTT proposal and renders
-    the better real-physics branch.
+    the better full-Newton branch.
     """
     torch.manual_seed(args.seed)
     env = ball_mod.make_env(args)
@@ -77,16 +77,20 @@ def _build_ball(args):
     # A brand-new reachable target, seeded apart from the train/held-out harvests so
     # it is genuinely held out from training.
     rng = np.random.default_rng(args.seed + 500_000)
-    target = ball_mod.reachable_target(env, rng, args.horizon)
+    target = ball_mod.reachable_target(env, rng, args.steps)
 
     # Surrogate-optimize the launch for this target (no simulator in the loop), then
     # fully refine both the cold and BPTT starts and keep the better real branch.
     batch = ball_mod.single_target_batch(held_out, target)
+    starts = ball_mod.feasible_sobol_launches(
+        args.opt_samples, seed=args.seed + 600_000
+    )
     proposal = surrogate.optimize_multistart(
         batch,
         starts=args.opt_samples,
+        initial_params=starts,
         steps=args.opt_steps,
-        lr=0.08,
+        lr=ball_mod.BPTT_LR,
         seed=args.seed + 600_000,
     )
     plan = optimize_field_in_newton_multistart(
@@ -99,9 +103,9 @@ def _build_ball(args):
                 np.asarray(proposal["best_params"], np.float32).reshape(-1),
             )
         ),
-        optimization_steps=20,
-        lr=0.05,
-        rollout_steps=args.horizon,
+        optimization_steps=ball_mod.NEWTON_REFINE_STEPS,
+        lr=ball_mod.NEWTON_REFINE_LR,
+        steps=args.steps,
     )
     return env, plan, np.asarray(target, np.float32)
 
@@ -195,7 +199,7 @@ def render_newton_gif(
         viewer.end_frame()
         frames.append(capture_frame(viewer))
     frames.extend([frames[-1]] * hold_frames)
-    save_gif(frames, path, fps=args.fps)
+    save_gif(frames, path, fps=args.fps, palette=True, optimize=True)
     return frames
 
 
@@ -207,8 +211,8 @@ def run(args):
     env.reset(particle_qd=np.asarray(plan["best_params"], np.float32).reshape(1, 3))
     # Roll out generously and let trim_to_target end the clip at the ball's closest
     # approach: the frictionless ball never settles, it bounces and drifts away, so a
-    # fixed horizon would either stop mid-flight or sail past the target.
-    states = env.rollout(max(args.horizon + 84, 120), keep_states=True).states
+    # fixed step count would either stop mid-flight or sail past the target.
+    states = env.rollout(max(args.steps + 84, 120), keep_states=True).states
     if states is None:
         raise RuntimeError("render rollout did not retain Newton states")
     render_newton_gif(
@@ -238,21 +242,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--elev", type=float, default=-18.0)
     # Match the scorecard config so the target-conditioned surrogate generalizes
     # to the held-out target and supplies a useful BPTT proposal. The safeguarded
-    # Newton portfolio renders the better refined real-physics branch.
+    # Newton portfolio renders the better refined full-simulation branch.
     p.add_argument("--samples", type=int, default=128)
     p.add_argument("--val-samples", type=int, default=32)
     p.add_argument("--epochs", type=int, default=600)
-    p.add_argument("--horizon", type=int, default=36)
+    p.add_argument("--steps", type=int, default=36)
     p.add_argument("--substeps", type=int, default=None)
     p.add_argument("--hidden-dim", type=int, default=192)
     p.add_argument("--depth", type=int, default=4)
     p.add_argument("--opt-samples", type=int, default=64)
     p.add_argument("--opt-steps", type=int, default=120)
     p.add_argument("--seed", type=int, default=123)
-    # Default to CUDA when present: headless GL frame capture (ViewerGL.get_frame)
-    # only works on a CUDA viewer device, and the viewer device follows the model
-    # device. On a CPU-only box CUDA interop is absent, so get_frame's copy fallback
-    # makes CPU capture work too. See NEWTON_VIEWER_BUGS.md.
+    # Default to CUDA when present: headless GL frame capture is unsafe on CPU
+    # in Newton releases before 1.2.2 when CUDA is available.
     default_device = "cuda" if torch.cuda.is_available() else "cpu"
     p.add_argument("--newton-device", default=default_device)
     p.add_argument("--torch-device", default=default_device)

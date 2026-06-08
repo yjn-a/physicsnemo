@@ -19,7 +19,7 @@
 These utilities cover the parts of "render a Newton scene to a video" that every
 example renderer repeats:
 
-* framing a Z-up camera on a bounding box (``look_at``, ``frame_bounding_box``,
+* framing a Z-up camera on a bounding box (``frame_bounding_box``,
   ``aim_camera``),
 * opening Newton's GL viewer headlessly and grabbing frames (``headless_viewer``,
   ``capture_frame``),
@@ -31,15 +31,22 @@ construction, what to draw each frame, and any scene-specific overlays. The heav
 optional dependencies (Newton's GL viewer, Warp, and Pillow) are imported lazily
 inside the functions that use them, so importing this module never pulls in
 Newton or a display stack.
+
+Like the rest of the ``experimental/integrations/newton`` subpackage, these
+helpers use prose-style docstrings rather than the NumPy-style
+``Parameters``/``Returns`` sections used elsewhere in PhysicsNeMo.
 """
 
 from __future__ import annotations
 
+import importlib
 import math
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
+from packaging.version import InvalidVersion, Version
 
 if TYPE_CHECKING:
     from PIL.Image import Image as PILImage
@@ -50,14 +57,38 @@ __all__ = [
     "draw_text",
     "frame_bounding_box",
     "headless_viewer",
-    "look_at",
     "save_gif",
     "stack_horizontal",
 ]
 
-# A frame is either a Pillow image or an ``(H, W, 3|4)`` ``uint8`` array.
+# A frame is either a Pillow image or an ``(H, W, 3|4)`` ``uint8`` array; a
+# ``Vec3Like`` is anything ``np.asarray`` turns into a 3-vector. These are
+# deliberately loose, unvalidated aliases (not statically enforced types):
+# every consumer either calls ``np.asarray(...)`` or routes through
+# ``_as_image``, which accept both shapes via duck typing.
 Frame = Any
 Vec3Like = Any
+
+
+def _require_pillow(submodule: str = "Image") -> Any:
+    """Import and return a ``PIL`` submodule, with install guidance on failure.
+
+    Pillow is an optional dependency (pulled in by the ``newton`` extra), so the
+    five image helpers in this module import it lazily through here to surface an
+    actionable message instead of a bare ``ModuleNotFoundError: No module named
+    'PIL'``.
+    """
+    try:
+        return importlib.import_module(f"PIL.{submodule}")
+    except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency.
+        if exc.name is not None and exc.name.split(".")[0] != "PIL":
+            raise
+        raise RuntimeError(
+            "Pillow is required for physicsnemo.experimental.integrations.newton "
+            "visualization. Install it with `uv sync --extra newton`, or install "
+            'PhysicsNeMo with the Newton extra (for example, `pip install '
+            '"nvidia-physicsnemo[cu12,newton]"`).'
+        ) from exc
 
 
 def look_at(position: Vec3Like, target: Vec3Like) -> tuple[float, float]:
@@ -125,36 +156,42 @@ def aim_camera(
     )
 
 
-def headless_viewer(width: int, height: int, **kwargs: Any) -> Any:
-    """Open Newton's GL viewer in headless mode for offscreen rendering."""
+def headless_viewer(width: int, height: int, *, vsync: bool = False) -> Any:
+    """Open Newton's GL viewer in headless mode for offscreen rendering.
+
+    The viewer's compute device is selected by Warp/the model device (e.g.
+    ``--newton-device cuda``), not by this function.
+    """
     import newton.viewer
 
-    return newton.viewer.ViewerGL(width=width, height=height, headless=True, **kwargs)
+    return newton.viewer.ViewerGL(
+        width=width, height=height, headless=True, vsync=vsync
+    )
 
 
 def capture_frame(viewer: Any) -> "PILImage":
     """Grab the current viewer frame as an RGB ``PIL.Image`` (copied off the GPU).
 
-    Raises a clear error instead of letting Newton segfault when the viewer runs on
-    a non-CUDA device while CUDA is available: ``ViewerGL.get_frame`` reads the
-    frame back through GL<->CUDA interop and returns a CUDA pointer tagged as a
-    ``device="cpu"`` array, which its CPU copy kernel then dereferences on the host.
-    Headless GL capture therefore requires a CUDA viewer device (i.e. a CUDA model);
-    see ``examples/newton/diffsim/NEWTON_VIEWER_BUGS.md``.
+    Newton releases before 1.2.2 can segfault when a CPU viewer captures a frame
+    on a host where CUDA is available. For those releases, this helper raises an
+    actionable error before entering the unsafe upstream readback path.
     """
     import warp as wp
-    from PIL import Image
 
-    # TODO(newton 1.2.2): remove this guard once Newton ships the get_frame fix
-    # (non-CUDA readback path). Tracked in examples/newton/diffsim/NEWTON_VIEWER_BUGS.md;
-    # the guard is only a stand-in for the upstream segfault and should go away then.
+    Image = _require_pillow("Image")
+
     device = getattr(viewer, "device", None)
-    if device is not None and not device.is_cuda and wp.is_cuda_available():
+    if (
+        _newton_cpu_capture_is_unsafe()
+        and device is not None
+        and not device.is_cuda
+        and wp.is_cuda_available()
+    ):
         raise RuntimeError(
             "capture_frame() needs a CUDA viewer device: ViewerGL.get_frame() "
-            "segfaults on a non-CUDA device when CUDA is available (its GL<->CUDA "
-            "readback hands a CUDA pointer to a CPU kernel). Build the model on CUDA "
-            "so the viewer runs on CUDA, e.g. pass --newton-device cuda. "
+            "is unsafe on a non-CUDA device in Newton releases before 1.2.2 when "
+            "CUDA is available. Build the model on CUDA so the viewer runs on CUDA, "
+            "e.g. pass --newton-device cuda, or upgrade Newton. "
             f"Got viewer.device={device!r}."
         )
 
@@ -164,8 +201,16 @@ def capture_frame(viewer: Any) -> "PILImage":
     return Image.fromarray(np.ascontiguousarray(frame.copy()))
 
 
+def _newton_cpu_capture_is_unsafe() -> bool:
+    """Return whether the installed Newton predates safe CPU frame readback."""
+    try:
+        return Version(version("newton")) < Version("1.2.2")
+    except (PackageNotFoundError, InvalidVersion):
+        return True
+
+
 def _as_image(frame: Frame) -> "PILImage":
-    from PIL import Image
+    Image = _require_pillow("Image")
 
     if isinstance(frame, np.ndarray):
         return Image.fromarray(frame)
@@ -188,7 +233,7 @@ def stack_horizontal(
     if not images:
         raise ValueError("stack_horizontal needs at least one frame")
 
-    from PIL import Image
+    Image = _require_pillow("Image")
 
     width = sum(image.width for image in images) + gap * (len(images) - 1)
     height = max(image.height for image in images)
@@ -214,7 +259,7 @@ def draw_text(
     ``frame`` may be a ``PIL.Image`` or array. Pass ``background`` (an RGBA tuple)
     to draw a translucent box sized to the text behind it.
     """
-    from PIL import ImageDraw
+    ImageDraw = _require_pillow("ImageDraw")
 
     image = _as_image(frame).convert("RGB")
     draw = ImageDraw.Draw(image, "RGBA")
@@ -235,16 +280,29 @@ def save_gif(
 ) -> Path:
     """Write ``frames`` as a looping animated GIF and return the output path.
 
-    Frames may be ``PIL.Image`` objects or arrays. ``palette=True`` quantizes each
-    frame to an adaptive palette first (smaller files, slightly lossy color),
-    which suits flat-shaded scenes.
+    Frames may be ``PIL.Image`` objects or arrays and must all share the same
+    size. ``palette=True`` quantizes each frame to its own adaptive palette first
+    (smaller files, slightly lossy color), which suits flat-shaded scenes; on
+    color-rich content (gradients, anti-aliased/shaded renders) the independent
+    per-frame palettes can introduce inter-frame color shimmer, so leave
+    ``palette=False`` there. ``fps`` must be positive; GIF frame durations are
+    integer milliseconds, so the per-frame duration is rounded to the nearest ms.
     """
+    if fps <= 0:
+        raise ValueError("save_gif needs a positive fps")
     path = Path(path)
     images = [_as_image(frame) for frame in frames]
     if not images:
         raise ValueError("save_gif needs at least one frame")
+    expected_size = images[0].size
+    for index, image in enumerate(images):
+        if image.size != expected_size:
+            raise ValueError(
+                "save_gif needs all frames to share the same size: frame "
+                f"{index} is {image.size}, expected {expected_size}"
+            )
     if palette:
-        from PIL import Image
+        Image = _require_pillow("Image")
 
         images = [image.convert("P", palette=Image.ADAPTIVE) for image in images]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -252,7 +310,7 @@ def save_gif(
         path,
         save_all=True,
         append_images=images[1:],
-        duration=int(1000.0 / max(1.0, float(fps))),
+        duration=round(1000.0 / float(fps)),
         loop=0,
         optimize=optimize,
     )

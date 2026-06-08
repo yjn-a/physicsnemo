@@ -85,6 +85,12 @@ def test_reference_cartpole_matches_released_scene_dynamics() -> None:
         state_0, state_1 = state_1, state_0
 
     assert model.body_mass.numpy().tolist() == pytest.approx([50.0, 2.5])
+    # Golden dynamics snapshot of newton.solvers.SolverFeatherstone, captured
+    # against newton 1.2.1 (pyproject lower bound newton>=1.2.0). These are a
+    # deliberate tripwire on the reference solver, so the tight tolerances are
+    # intentional: a Newton point-release that perturbs these values is a real
+    # change to the released scene dynamics and should be reviewed, then the
+    # constants re-captured against the new Newton version.
     assert state_0.joint_q.numpy().tolist() == pytest.approx(
         [0.00493297, -0.00722432], abs=1.0e-6
     )

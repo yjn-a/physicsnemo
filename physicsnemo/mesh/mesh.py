@@ -1313,6 +1313,7 @@ class Mesh:
         self,
         cell_indices: Sequence[int] | torch.Tensor | None = None,
         alpha: float = 1.0,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Sample random points on specified cells of the mesh.
 
@@ -1337,6 +1338,8 @@ class Mesh:
             - alpha = 1.0: Uniform distribution over the simplex (default)
             - alpha > 1.0: Concentrates samples toward the center of each cell
             - alpha < 1.0: Concentrates samples toward vertices and edges
+        generator : torch.Generator, optional
+            Random generator used for reproducible uniform sampling.
 
         Returns
         -------
@@ -1367,6 +1370,22 @@ class Mesh:
             mesh=self,
             cell_indices=cell_indices,
             alpha=alpha,
+            generator=generator,
+        )
+
+    def sample_random_points(
+        self,
+        num_samples: int,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Sample uniformly over the length, area, or volume of this mesh."""
+        from physicsnemo.mesh.sampling import sample_random_points
+
+        return sample_random_points(
+            self,
+            num_samples,
+            generator=generator,
         )
 
     def sample_data_at_points(
@@ -1382,7 +1401,7 @@ class Mesh:
 
         This method retrieves mesh data at arbitrary spatial locations. Note that
         "sample" here means "extract/query at specific points" - NOT random sampling.
-        For random point sampling, see :meth:`sample_random_points_on_cells`.
+        For random point sampling, see :meth:`sample_random_points`.
 
         Containment queries are BVH-accelerated (O(n_queries * log(n_cells))).
 

@@ -27,8 +27,8 @@ A small NeRD model is trained inline (so the script is self-contained), then a
 single-world cartpole is replayed under each stepper. GIFs are assembled with PIL
 because imageio is not in the Newton venv.
 
-Run (point PYTHONPATH at a Newton checkout):
-    PYTHONPATH=/path/to/newton uv run python \
+Run from the PhysicsNeMo repository root:
+    uv run python \
         examples/newton/nerd/render_nerd_comparison.py
 """
 
@@ -37,6 +37,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+# Resolved via the script directory on sys.path: run this file directly (as the
+# module docstring and README instruct), not as an imported package module.
 import example_cartpole_nerd as nerd_ex
 import newton
 import numpy as np
@@ -74,10 +76,10 @@ def _train_nerd(args, device: str) -> object:
             scene,
             cart_band=args.cart_band,
             init_velocity=args.init_velocity,
-            torque_scale=args.torque_scale,
+            force_scale=args.force_scale,
         ),
         num_trajectories=args.num_worlds,
-        num_frames=args.num_frames,
+        steps=args.steps,
         config=config,
         dynamics_model=dynamics_model,
         model_kwargs=model_kwargs,
@@ -89,7 +91,7 @@ def _train_nerd(args, device: str) -> object:
     return trained
 
 
-def _roll_teacher(scene, q0, qd0, horizon):
+def _roll_teacher(scene, q0, qd0, steps):
     """Roll the analytical solver, returning the per-frame ``joint_q`` trajectory."""
     state_0, state_1, control = (
         scene.model.state(),
@@ -107,7 +109,7 @@ def _roll_teacher(scene, q0, qd0, horizon):
         [field_to_torch(state_0.joint_q).clone()],
         [field_to_torch(state_0.joint_qd).clone()],
     )
-    for _ in range(horizon):
+    for _ in range(steps):
         for _ in range(scene.substeps):
             state_0.clear_forces()
             scene.solver.step(state_0, state_1, control, None, scene.sim_dt)
@@ -117,13 +119,12 @@ def _roll_teacher(scene, q0, qd0, horizon):
     return torch.stack(traj_q), torch.stack(traj_qd)
 
 
-def _roll_nerd(scene, trained, q0, qd0, horizon, device):
+def _roll_nerd(scene, trained, q0, qd0, steps, device):
     """Free-run NeRD from the same initial state as the teacher (fully
     autoregressive, history grows from empty); return the per-frame ``joint_q``."""
     learned_step = trained.as_step_model(
         newton_model=scene.model,
         device=device,
-        input_from_step=lambda state, control, contacts, dt: control,
     )
     state_0, state_1 = (
         scene.model.state(),
@@ -137,8 +138,13 @@ def _roll_nerd(scene, trained, q0, qd0, horizon, device):
     )
     traj_q = [field_to_torch(state_0.joint_q).clone()]
     zero_inputs = torch.zeros((1, trained.external_input_dim), device=device)
-    for _ in range(horizon):
-        learned_step(state_0, state_1, zero_inputs, None, scene.dt)
+    for _ in range(steps):
+        learned_step.step_with_inputs(
+            state_0,
+            state_1,
+            zero_inputs,
+            dt=scene.dt,
+        )
         state_0, state_1 = state_1, state_0
         traj_q.append(field_to_torch(state_0.joint_q).clone())
     return torch.stack(traj_q)
@@ -211,8 +217,7 @@ def run(args: argparse.Namespace) -> str:
     )
 
     frames = [
-        stack_horizontal([a, b], gap=4)
-        for a, b in zip(teacher_frames, nerd_frames)
+        stack_horizontal([a, b], gap=4) for a, b in zip(teacher_frames, nerd_frames)
     ]
     path = out_dir / "cartpole_nerd.gif"
     save_gif(frames, path, fps=args.fps, palette=True)
@@ -228,10 +233,23 @@ def parse_args() -> argparse.Namespace:
         default=Path(__file__).resolve().parents[3] / "docs" / "img" / "newton",
     )
     parser.add_argument("--num-worlds", type=int, default=1024)
-    parser.add_argument("--num-frames", type=int, default=100)
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=100,
+        help="per-trajectory rollout length for the teacher data used to train NeRD",
+    )
     parser.add_argument("--cart-band", type=float, default=1.0)
     parser.add_argument("--init-velocity", type=float, default=1.0)
-    parser.add_argument("--torque-scale", type=float, default=1500.0)
+    parser.add_argument(
+        "--force-scale",
+        "--torque-scale",
+        dest="force_scale",
+        type=float,
+        default=1500.0,
+        help="cart prismatic-joint force scale in newtons (--torque-scale is a "
+        "deprecated alias)",
+    )
     parser.add_argument("--epochs", type=int, default=150)
     parser.add_argument(
         "--steps-per-epoch",
@@ -249,7 +267,12 @@ def parse_args() -> argparse.Namespace:
         choices=tuple(nerd_ex.MODEL_LABELS),
         default="nerd-transformer",
     )
-    parser.add_argument("--frames", type=int, default=160)
+    parser.add_argument(
+        "--frames",
+        type=int,
+        default=160,
+        help="number of frames in the rendered comparison rollout",
+    )
     parser.add_argument("--stride", type=int, default=2)
     parser.add_argument("--release", type=float, default=0.6)
     parser.add_argument("--cart-push", type=float, default=0.6)

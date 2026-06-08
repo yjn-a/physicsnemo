@@ -32,6 +32,7 @@ library. It uses only Newton's public API (``ModelBuilder``, ``Mesh``,
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import newton
@@ -62,6 +63,10 @@ NOZZLE_WALL_THICKNESS = 0.018
 NOZZLE_COLLISION_MARGIN = 0.0015
 NOZZLE_PROFILE_POINTS = 40
 NOZZLE_RADIAL_SEGMENTS = 64
+
+# Single source of truth for the messy-inlet RNG seed, shared by the particle
+# emitter and SimulationOptions so the value cannot drift between them.
+DEFAULT_PARTICLE_SEED = 422
 
 
 @dataclass
@@ -165,6 +170,8 @@ def build_nozzle_mesh(
     """Surface-of-revolution shell mesh from a 1D radius profile."""
     profile = np.asarray(profile_radii, dtype=np.float64)
     k_rings, n = profile.shape[0], num_segments
+    if k_rings < 2:
+        raise ValueError("profile must have at least 2 rings")
     theta = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
     cos_t, sin_t = np.cos(theta), np.sin(theta)
     inner_rings, outer_rings = [], []
@@ -212,7 +219,10 @@ def build_nozzle_mesh(
 
 
 def emit_messy_input_particles(
-    nozzle_top_z: float, voxel_size: float, density: float, seed: int = 422
+    nozzle_top_z: float,
+    voxel_size: float,
+    density: float,
+    seed: int = DEFAULT_PARTICLE_SEED,
 ):
     """The fixed lumpy inlet charge (ellipsoid pulses + droplets) above the nozzle."""
     rng = np.random.default_rng(seed)
@@ -298,7 +308,7 @@ class SimulationOptions:
     flow_warmup_frames: int = 3
     floor_buffer: float = 0.19
     floor_thickness: float = 0.004
-    particle_seed: int = 422
+    particle_seed: int = DEFAULT_PARTICLE_SEED
 
 
 def _build_world(design: np.ndarray, opts: SimulationOptions) -> newton.ModelBuilder:
@@ -421,12 +431,13 @@ def _combined_metric(
 
 
 def _engineering_penalty(design: np.ndarray, opts: SimulationOptions) -> float:
-    profile = design_to_profile(repair_design(design))
+    repaired = repair_design(design)
+    profile = design_to_profile(repaired)
     dz = opts.height / max(1, profile.shape[0] - 1)
     slope_excess = max(
         0.0, float(np.max(np.abs(np.diff(profile))) / max(dz, 1.0e-6)) - 0.55
     )
-    aperture_floor = max(0.0, 0.016 - float(repair_design(design)[2]))
+    aperture_floor = max(0.0, 0.016 - float(repaired[2]))
     return float(0.030 * slope_excess**2 + 30.0 * aperture_floor**2)
 
 
@@ -439,83 +450,96 @@ def _smooth(values: np.ndarray, window: int) -> np.ndarray:
 
 
 def evaluate_designs(
-    designs: np.ndarray, opts: SimulationOptions
+    designs: np.ndarray, opts: SimulationOptions, device: str | None = None
 ) -> tuple[np.ndarray, dict]:
     """Simulate a batch of nozzle designs in Newton MPM and return the objective.
 
     Builds a ``B``-world model, steps the implicit-MPM solver until the inlet
     charge drains, and measures the normalized mass-flow rate, its stability, and
     spread at a plane below each nozzle. Returns ``(metrics, details)`` where
-    ``metrics`` is the ``(B,)`` objective to minimize (see :func:`_combined_metric`).
+    ``metrics`` is the ``(B,)`` objective to minimize, combining the flow-quality
+    score (see :func:`_combined_metric`) with a manufacturability term (see
+    :func:`_engineering_penalty`).
+
+    ``device`` selects the Warp device for the model build and MPM solve (e.g.
+    ``"cpu"`` or ``"cuda:0"``); when ``None`` the solve runs on Warp's default
+    device (the GPU when one is visible).
     """
     designs = np.asarray(designs, dtype=np.float32)
-    model, offsets = build_multi_world_model(designs, opts)
-    solver = make_mpm_solver(model, opts)
-    B = offsets.shape[0]
-    s0, s1 = model.state(), model.state()
-    sim_dt = 1.0 / (opts.fps * opts.substeps)
-    n_frames = max(1, int(opts.sim_time * opts.fps))
-    pw = model.particle_world.numpy()
-    z_meas = opts.z_offset - opts.measurement_drop
-    measurement_min_z = z_meas - opts.measurement_window
+    scope = wp.ScopedDevice(device) if device is not None else nullcontext()
+    with scope:
+        model, offsets = build_multi_world_model(designs, opts)
+        solver = make_mpm_solver(model, opts)
+        B = offsets.shape[0]
+        s0, s1 = model.state(), model.state()
+        sim_dt = 1.0 / (opts.fps * opts.substeps)
+        n_frames = max(1, int(opts.sim_time * opts.fps))
+        pw = model.particle_world.numpy()
+        z_meas = opts.z_offset - opts.measurement_drop
+        measurement_min_z = z_meas - opts.measurement_window
 
-    spread_accum = np.zeros(B)
-    spread_count = np.zeros(B, dtype=np.int64)
-    first_exit = np.full(B, -1, dtype=np.int64)
-    finish = np.full(B, -1, dtype=np.int64)
-    crossed = np.zeros(B, dtype=np.int64)
-    failed = np.zeros(B, dtype=bool)
-    counts = np.array([(pw == w).sum() for w in range(B)], dtype=np.int64)
-    flow_samples: list[list[float]] = [[] for _ in range(B)]
-    min_exit = np.maximum(4, np.ceil(0.05 * np.maximum(counts, 1)).astype(np.int64))
-    max_above = np.maximum(2, np.ceil(0.02 * np.maximum(counts, 1)).astype(np.int64))
-    prev_z = s0.particle_q.numpy()[:, 2].copy()
+        spread_accum = np.zeros(B)
+        spread_count = np.zeros(B, dtype=np.int64)
+        first_exit = np.full(B, -1, dtype=np.int64)
+        finish = np.full(B, -1, dtype=np.int64)
+        crossed = np.zeros(B, dtype=np.int64)
+        failed = np.zeros(B, dtype=bool)
+        counts = np.array([(pw == w).sum() for w in range(B)], dtype=np.int64)
+        flow_samples: list[list[float]] = [[] for _ in range(B)]
+        min_exit = np.maximum(4, np.ceil(0.05 * np.maximum(counts, 1)).astype(np.int64))
+        max_above = np.maximum(
+            2, np.ceil(0.02 * np.maximum(counts, 1)).astype(np.int64)
+        )
+        prev_z = s0.particle_q.numpy()[:, 2].copy()
 
-    frame = 0
-    for frame in range(n_frames):
-        for _ in range(opts.substeps):
-            solver.step(s0, s1, None, None, sim_dt)
-            s0, s1 = s1, s0
-        pos = s0.particle_q.numpy()
-        finite = np.isfinite(pos).all(axis=1)
-        if not finite.all():
+        for frame in range(n_frames):
+            for _ in range(opts.substeps):
+                solver.step(s0, s1, None, None, sim_dt)
+                s0, s1 = s1, s0
+            pos = s0.particle_q.numpy()
+            finite = np.isfinite(pos).all(axis=1)
+            if not finite.all():
+                for w in range(B):
+                    if np.any((pw == w) & ~finite):
+                        failed[w] = True
+                        finish[w] = frame
+                pos = np.nan_to_num(pos, nan=1.0e6, posinf=1.0e6, neginf=-1.0e6)
+            all_done = True
             for w in range(B):
-                if np.any((pw == w) & ~finite):
-                    failed[w] = True
-                    finish[w] = frame
-            pos = np.nan_to_num(pos, nan=1.0e6, posinf=1.0e6, neginf=-1.0e6)
-        all_done = True
-        for w in range(B):
-            if failed[w] or finish[w] >= 0:
-                continue
-            m_world = pw == w
-            m_cross = (
-                m_world
-                & (prev_z >= z_meas)
-                & (pos[:, 2] < z_meas)
-                & (pos[:, 2] > measurement_min_z)
-            )
-            new_cross = int(m_cross.sum())
-            crossed[w] += new_cross
-            if first_exit[w] < 0 and crossed[w] >= int(min_exit[w]):
-                first_exit[w] = frame
-            if first_exit[w] >= 0:
-                flow_samples[w].append(new_cross * opts.fps / max(1, int(counts[w])))
-                m_win = m_world & (pos[:, 2] < z_meas) & (pos[:, 2] > measurement_min_z)
-                pq = pos[m_win] - offsets[w]
-                if pq.shape[0] >= 4:
-                    spread_accum[w] += float(
-                        np.sqrt(np.var(pq[:, 0]) + np.var(pq[:, 1]))
+                if failed[w] or finish[w] >= 0:
+                    continue
+                m_world = pw == w
+                m_cross = (
+                    m_world
+                    & (prev_z >= z_meas)
+                    & (pos[:, 2] < z_meas)
+                    & (pos[:, 2] > measurement_min_z)
+                )
+                new_cross = int(m_cross.sum())
+                crossed[w] += new_cross
+                if first_exit[w] < 0 and crossed[w] >= int(min_exit[w]):
+                    first_exit[w] = frame
+                if first_exit[w] >= 0:
+                    flow_samples[w].append(
+                        new_cross * opts.fps / max(1, int(counts[w]))
                     )
-                    spread_count[w] += 1
-            remaining = int((m_world & (pos[:, 2] >= z_meas)).sum())
-            if first_exit[w] >= 0 and remaining <= int(max_above[w]):
-                finish[w] = frame
-            else:
-                all_done = False
-        prev_z = pos[:, 2].copy()
-        if all_done:
-            break
+                    m_win = (
+                        m_world & (pos[:, 2] < z_meas) & (pos[:, 2] > measurement_min_z)
+                    )
+                    pq = pos[m_win] - offsets[w]
+                    if pq.shape[0] >= 4:
+                        spread_accum[w] += float(
+                            np.sqrt(np.var(pq[:, 0]) + np.var(pq[:, 1]))
+                        )
+                        spread_count[w] += 1
+                remaining = int((m_world & (pos[:, 2] >= z_meas)).sum())
+                if first_exit[w] >= 0 and remaining <= int(max_above[w]):
+                    finish[w] = frame
+                else:
+                    all_done = False
+            prev_z = pos[:, 2].copy()
+            if all_done:
+                break
 
     spreads = np.zeros(B, dtype=np.float32)
     flow_norm = np.zeros(B, dtype=np.float32)
@@ -531,8 +555,11 @@ def evaluate_designs(
         if counts[w] > 0:
             coverage[w] = crossed[w] / float(counts[w])
         samples = _smooth(np.asarray(flow_samples[w]), opts.flow_smoothing_frames)
-        if samples.size > opts.flow_warmup_frames:
-            samples = samples[opts.flow_warmup_frames :]
+        # Always drop the startup-transient warmup frames so the flow metrics are
+        # not biased by them, even for short post-exit windows (where the trim may
+        # leave no samples and the defaults flow_norm=0 / flow_stab=1 then stand,
+        # a penalty for a poor/short design).
+        samples = samples[opts.flow_warmup_frames :]
         if samples.size > 0:
             flow_norm[w] = float(np.mean(samples))
             flow_stab[w] = float(np.std(samples) / max(float(np.mean(samples)), 1.0e-6))

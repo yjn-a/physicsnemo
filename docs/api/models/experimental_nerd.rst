@@ -1,24 +1,24 @@
 Experimental Neural Robot Dynamics (NeRD)
 =========================================
 
-These models live under :mod:`physicsnemo.experimental` and may change as the
+These models live under ``physicsnemo.experimental`` and may change as the
 NeRD workflows mature.
 
-A causal relative-dynamics sequence model. ``NeRDTransformer`` consumes a history window of per-step input
-tokens (a robot state embedding concatenated with its actuation and any
-conditioning) and emits a per-token prediction. ``forward`` returns all tokens for
-teacher-forced training; autoregressive deployment uses the final token. The
-model is application neutral (choose scalar
-``input_dim`` / ``prediction_dim``); the delta-to-next-state conversion, the
-robot-centric framing, and normalization live in the caller (see
-:mod:`physicsnemo.experimental.integrations.newton.nerd`).
+``NeRDTransformer`` is a causal relative-dynamics sequence model. It consumes a
+history window of per-step input tokens (a robot state embedding concatenated
+with its actuation and any conditioning) and emits a per-token prediction.
+``forward`` returns all tokens for teacher-forced training; autoregressive
+deployment uses the final token. The model is application neutral; the
+delta-to-next-state conversion, robot-centric framing, and normalization live
+in the caller, such as the Newton NeRD integration.
 
-The transformer reuses :class:`physicsnemo.nn.TimmSelfAttention`'s native causal
-attention path and PhysicsNeMo :class:`physicsnemo.core.Module` checkpointing.
+The transformer reuses ``physicsnemo.nn.TimmSelfAttention``'s native causal
+attention path and PhysicsNeMo ``Module`` checkpointing.
 The Newton integration supplies high-level teacher harvesting, automatic DDP
-training under ``torchrun``, evaluation, and deployment. This Transformer is the
-paper-compatible default; the Newton NeRD workflow can also train another normal
-sequence-to-sequence PhysicsNeMo or PyTorch module.
+training under ``torchrun``, evaluation, and deployment. Select
+``dynamics_model="NeRDTransformer"`` explicitly for the paper-compatible vector
+architecture; the workflow can also train another compatible PhysicsNeMo or
+PyTorch module.
 
 .. autoclass:: physicsnemo.experimental.models.nerd.NeRDTransformer
     :show-inheritance:
@@ -30,8 +30,8 @@ Entity-aware NeRD transformer
 
 ``NeRDEntityTransformer`` retains one token per body, particle, or other entity.
 It mixes entities within each frame, then applies causal attention through time.
-The generic Newton NeRD workflow selects it automatically for entity-shaped
-state.
+Select ``dynamics_model="NeRDEntityTransformer"`` explicitly for entity-shaped
+state; the workflow does not infer an architecture from state shape.
 
 .. autoclass:: physicsnemo.experimental.models.nerd.NeRDEntityTransformer
     :show-inheritance:

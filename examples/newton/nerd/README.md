@@ -1,12 +1,18 @@
 <!-- markdownlint-disable MD033 -->
 # Neural Robot Dynamics for Newton
 
-These examples show how [Neural Robot Dynamics](https://neural-robot-dynamics.github.io/)
-(NeRD) can learn a single Newton simulation step and then run that learned model
-on its own, frame after frame, in place of the analytical solver.
+PhysicsNeMo gives you the reusable tools to train a neural network that replaces
+a physics solver, then deploy that learned model back into the simulator. These
+examples are a worked demonstration of that on top of the **Newton + PhysicsNeMo
+integration**, using [Neural Robot Dynamics](https://neural-robot-dynamics.github.io/) (NeRD).
 
-We include two deliberately different problems so you can watch the same
-workflow stretch across very different physics:
+The point is to show *why* PhysicsNeMo is useful. The same workflow learns a
+single Newton simulation step and then runs that learned model on its own, frame
+after frame, in place of the analytical solver. It is not meant to be a finished
+robotics product, but a reusable pattern you can apply to your own physics.
+
+We include two deliberately different problems so you can watch the same workflow
+stretch across very different physics:
 
 | Example | Newton state learned by NeRD | Teacher |
 | --- | --- | --- |
@@ -19,12 +25,12 @@ writing a new trainer or deployment API.
 
 ## What NeRD learns
 
-The core idea is small but powerful: instead of learning an entire trajectory,
-NeRD learns to reproduce a *single* simulation step. Newton's solver advances
-the world by one frame; NeRD learns to imitate that one transition. Once it can
+The core idea is small but powerful. Instead of learning an entire trajectory,
+NeRD learns to reproduce a *single* simulation step. Newton's solver advances the
+world by one frame, and NeRD learns to imitate that one transition. Once it can
 do that reliably, you can call it over and over, feeding each prediction back in
-as the next input, and let it generate a full rollout on its own, no analytical
-solver in the loop.
+as the next input, and let it generate a full rollout on its own, with no
+analytical solver in the loop.
 
 Concretely, let `s[t]` be the physical state at frame `t`, `c[t]` any input your
 application defines (forces, target poses, commands, and so on), and `h` the
@@ -45,7 +51,7 @@ A few things are worth unpacking here:
   paper.
 - **It looks at a short window of history.** The model conditions on the last
   `h` frames (`state[t-h+1:t]`) rather than just the current frame. This causal
-  window lets it capture effects that a single snapshot can't, such as contact
+  window lets it capture effects that a single snapshot cannot, such as contact
   and velocity history, which matters most in the contact-rich RJ45 example.
 - **The state codec speaks each quantity's native geometry.** `encode`, the
   relative update, and `integrate` are all defined by the codec so that updates
@@ -57,15 +63,15 @@ A few things are worth unpacking here:
   statistics over the collected trajectories and trains the model on normalized
   relative dynamics, so no single channel dominates the loss.
 
-The real test isn't one-step accuracy, it's the **free-running rollout**. During
-evaluation, each prediction becomes the next input to the model, with no teacher
-correction. This is the hard, deployment-relevant regime: a tiny per-step error
-can compound into large long-horizon drift, so the scorecards in this folder
-report error accumulated over hundreds of autoregressive frames rather than a
-single step.
+The real test is not one-step accuracy, it is the **free-running rollout**.
+During evaluation, each prediction becomes the next input to the model, with no
+teacher correction. This is the hard, deployment-relevant regime: a tiny per-step
+error can compound into large long-horizon drift, so the scorecards in this
+folder report error accumulated over hundreds of autoregressive frames rather
+than a single step.
 
 Throughout, Newton stays the source of teacher trajectories and held-out
-validation, and PhysicsNeMo handles the rest, the learned models, distributed
+validation, and PhysicsNeMo handles the rest: the learned models, distributed
 training, normalization, causal windows, evaluation utilities, checkpoints, and
 live learned-step deployment.
 
@@ -79,9 +85,9 @@ The reusable API has just four pieces:
 
 | Piece | Responsibility |
 | --- | --- |
-| advanced `NeRDStateCodec` | Read/write Newton state and encode physically valid relative updates |
+| `NeRDStateCodec` | Read/write Newton state and encode physically valid relative updates (advanced: you only touch this for custom state) |
 | `NeRDProblem` | Reset and advance one application-specific Newton run |
-| `fit_nerd` / advanced `train_nerd` | Collect or consume trajectories, normalize them, and train |
+| `fit_nerd` | Collect or consume trajectories, normalize them, and train (advanced: `train_nerd` is the lower-level entry point) |
 | `TrainedNeRDModel` | Evaluate, save/load, predict, and create a `NewtonStepModel` |
 
 For a standard Newton scene, a new problem can be refreshingly small:
@@ -90,7 +96,15 @@ For a standard Newton scene, a new problem can be refreshingly small:
 import numpy as np
 import torch
 
-from physicsnemo.experimental.integrations.newton import NeRDProblem, fit_nerd
+from physicsnemo.experimental.integrations.newton import (
+    NeRDControlInput,
+    NeRDProblem,
+    fit_nerd,
+)
+
+
+# This example's Newton control has two generalized forces per world.
+control_input = NeRDControlInput("joint_f", per_world_shape=(2,))
 
 
 def randomize(env, rng: np.random.Generator):
@@ -101,12 +115,7 @@ def randomize(env, rng: np.random.Generator):
 def sample_inputs(rng, world_count, frame):
     # Any model input owned by the application. This may instead return
     # [world_count, entity_count, features] for per-body/per-particle inputs.
-    return torch.zeros(world_count, 3)
-
-
-def apply_inputs(env, inputs, frame, substep):
-    # Map the chosen features into Newton controls, forces, targets, or materials.
-    ...
+    return torch.zeros(world_count, 2)
 
 
 problem = NeRDProblem.from_env(
@@ -114,25 +123,32 @@ problem = NeRDProblem.from_env(
     state_codec="auto",
     randomize=randomize,
     sample_inputs=sample_inputs,
-    apply_inputs=apply_inputs,
+    apply_inputs=control_input.apply,
 )
 trained = fit_nerd(
     problem,
     num_trajectories=10_000,
-    num_frames=100,
+    steps=100,
+    dynamics_model="NeRDTransformer",
 )
 learned_step = trained.as_step_model(
     newton_model=env.model,
-    input_from_step=lambda state, control, contacts, dt: control.features,
+    input_from_step=control_input.from_step,
 )
 ```
 
 The inputs are intentionally defined by your example, not by NeRD itself. They
-might be joint forces, target poses, material properties, external loads,
-contact flags, commands, or a zero-width tensor for fully autonomous dynamics:
+might be joint forces, target poses, material properties, external loads, contact
+flags, commands, or a zero-width tensor for fully autonomous dynamics:
 
 - Global inputs use shape `[worlds, features]`.
 - Entity-aligned inputs use shape `[worlds, entities, features]`.
+- `NeRDControlInput` provides matched collection/deployment callbacks for a
+  named Newton control field, including namespaced fields such as
+  `mujoco.ctrl`.
+- Other `input_from_step` callbacks must extract and return the exact tensor
+  shape used for training; the Newton `Control` object is not itself a model
+  input.
 - A state-feedback policy can be captured inside the sampling callback.
 - A custom `NeRDStateCodec` can expose any fixed-topology Newton state and define
   its physically correct relative update.
@@ -144,30 +160,39 @@ contact flags, commands, or a zero-width tensor for fully autonomous dynamics:
   entirely.
 
 PhysicsNeMo automatically infers joint, body, particle, and coupled
-particle/body state. Fixed topology is the only fundamental NeRD assumption; if
-your application has variable topology, define a padded/masked representation in
-your example or custom codec.
+particle/body state. The built-in codecs assume fixed topology, stable entity
+ordering and labels, fixed state/input tensor shapes, and a consistent frame
+duration between training and deployment. If your application has variable
+topology, define a padded/masked representation in your example or custom codec.
 
-Device placement is optional, not baked into the workflow. Collection follows
-the Newton state, training follows the trajectory data, and an active
-PhysicsNeMo distributed run uses its rank-local device. Pass `device=...` only
-when you want to override that placement.
+Checkpoint compatibility includes normalized entity and joint labels, relative
+index order, topology, and field widths. A checkpoint therefore fails clearly
+when a live model reorders or relabels physical entities instead of silently
+writing predictions to the wrong bodies or joints.
+
+Device placement is optional, not baked into the workflow. Collection follows the
+Newton state, training follows the trajectory data, and an active PhysicsNeMo
+distributed run uses its rank-local device. Pass `device=...` only when you want
+to override that placement.
 
 ## Model flexibility
 
-`dynamics_model="auto"` picks the paper-compatible `NeRDTransformer` for vector
-state and `NeRDEntityTransformer` for entity-token state. Both reuse PhysicsNeMo
-attention and model infrastructure.
+Architecture selection is explicit:
 
-The workflow isn't tied to those architectures, though. `dynamics_model` can be:
+- choose `dynamics_model="NeRDTransformer"` for vector state and the causal
+  Transformer architecture used by the NeRD paper;
+- choose `dynamics_model="NeRDEntityTransformer"` for entity-token state, with
+  within-frame entity attention followed by causal temporal attention;
+- choose `dynamics_model="FullyConnected"` for Markovian vector dynamics.
 
-- one of the directly adapted PhysicsNeMo model-registry names
-  (`"NeRDTransformer"`, `"NeRDEntityTransformer"`, or `"FullyConnected"`);
-- a ready `torch.nn.Module`; or
+All three reuse PhysicsNeMo model infrastructure. The workflow does not infer an
+architecture from the state shape. `dynamics_model` can also be:
+
+- a ready `torch.nn.Module`
 - a builder that receives the advanced `NeRDModelSpec` once the input and output
-  shapes are known.
+  shapes are known
 
-Reach for the builder form when you want a different architecture; it makes the
+Reach for the builder form when you want a different architecture. It makes the
 mapping from `NeRDModelSpec` to that model's constructor explicit instead of
 guessing constructor argument names. For example, Cartpole's full state is
 Markovian, so a standard PhysicsNeMo MLP can ride the very same collection,
@@ -177,7 +202,7 @@ training, evaluation, checkpoint, and deployment path:
 trained = fit_nerd(
     problem,
     num_trajectories=10_000,
-    num_frames=100,
+    steps=100,
     dynamics_model="FullyConnected",
     model_kwargs={
         "layer_size": 192,
@@ -198,16 +223,16 @@ Newton-specific physics and deployment.
 The same `fit_nerd` or `train_nerd` call works in a single process or under an
 active distributed process group. PhysicsNeMo:
 
-- shards teacher collection across ranks;
-- computes global normalization statistics;
-- treats `NeRDTrainingConfig.batch_size` as a global batch;
-- trains with Distributed Data Parallel; and
-- returns the same deployable trained bundle on every rank.
+- shards teacher collection across ranks
+- computes global normalization statistics
+- treats `NeRDTrainingConfig.batch_size` as a global batch
+- trains with Distributed Data Parallel
+- returns the same deployable trained bundle on every rank
 
 Launch one process per available GPU:
 
 ```bash
-PYTHONPATH=/path/to/newton uv run torchrun --standalone \
+uv run torchrun --standalone \
   --nproc_per_node=<gpus_per_node> examples/newton/nerd/example_cartpole_nerd.py
 ```
 
@@ -217,22 +242,27 @@ The API and global training recipe stay the same for multi-node runs.
 
 The Cartpole example recreates the contact-free experiment from the NeRD paper.
 It uses a 50 kg cart, a 2.5 kg pole, a Featherstone teacher, five solver substeps
-per 60 Hz frame, random state and cart-force trajectories, wrapped relative
-joint updates, and the paper's passive free-running metric.
-The Cartpole URDF is adapted from the
+per 60 Hz frame, random state and cart-force trajectories, wrapped relative joint
+updates, and the paper's passive free-running metric. The Cartpole URDF is
+adapted from the
 [NeRD reference repository](https://github.com/NVlabs/neural-robot-dynamics/blob/main/envs/warp_sim_envs/assets/cartpole_single.urdf).
 
 ```bash
-# Scaled short run
-PYTHONPATH=/path/to/newton uv run python \
+# Tiny end-to-end smoke check (seconds, for verifying the pipeline runs)
+uv run python \
+  examples/newton/nerd/example_cartpole_nerd.py --smoke
+
+# Scaled short run: the unflagged default is still a 10K-trajectory /
+# 100K-optimizer-update GPU job, not a quick check
+uv run python \
   examples/newton/nerd/example_cartpole_nerd.py
 
 # Same NeRD physics workflow with a standard PhysicsNeMo model
-PYTHONPATH=/path/to/newton uv run python \
+uv run python \
   examples/newton/nerd/example_cartpole_nerd.py --model fully-connected
 
 # Paper data and optimization budget
-PYTHONPATH=/path/to/newton uv run torchrun --standalone \
+uv run torchrun --standalone \
   --nproc_per_node=<gpus_per_node> \
   examples/newton/nerd/example_cartpole_nerd.py --paper
 ```
@@ -240,7 +270,9 @@ PYTHONPATH=/path/to/newton uv run torchrun --standalone \
 ![NeRD Cartpole scorecard](../../../docs/img/newton/cartpole_nerd_scorecard.png)
 
 All values below use the same error, averaged over every predicted frame and
-2048 randomized passive trajectories.
+2048 randomized passive trajectories. The "Scaled short run" column uses a much
+smaller optimization budget than the paper, so its larger error is expected and
+not a failed reproduction (see the note below the table).
 
 | Horizon | Paper, published | Released checkpoint by paper authors | Scaled short run |
 | ---: | ---: | ---: | ---: |
@@ -249,17 +281,17 @@ All values below use the same error, averaged over every predicted frame and
 | 1000 | 0.033 m / 0.075 rad | 0.0318 m / 0.0761 rad | 0.4116 m / 0.3955 rad |
 
 The checked-in solid curves come from a scaled short run: 10K trajectories and
-100K optimizer updates. The released-checkpoint column records the paper
-authors' reference values; this repository does not load that external
-checkpoint. The short-run column uses this implementation and metric, and its
-gap simply reflects the much smaller optimization budget, not a claim that it
-reproduces the released checkpoint.
+100K optimizer updates. The released-checkpoint column records the paper authors'
+reference values, and this repository does not load that external checkpoint. The
+short-run column uses this implementation and metric, and its gap simply reflects
+the much smaller optimization budget, not a claim that it reproduces the released
+checkpoint.
 
 The renderer trains a compact model and shows the analytical and learned
 cartpoles face-on:
 
 ```bash
-PYTHONPATH=/path/to/newton uv run python \
+uv run python \
   examples/newton/nerd/render_nerd_comparison.py
 ```
 
@@ -275,21 +307,26 @@ task-critical connector bodies in the loss, while the generic NeRD trainer stays
 scene-independent.
 
 ```bash
+# Tiny end-to-end smoke check (verifies the pipeline runs on a CUDA GPU)
+uv run python \
+  examples/newton/nerd/example_rj45_nerd.py --smoke --device cuda
+
 # Full training and held-out evaluation (the contact scene requires a CUDA GPU)
-PYTHONPATH=/path/to/newton uv run python \
+uv run python \
   examples/newton/nerd/example_rj45_nerd.py --full --save-checkpoint --device cuda
 
 # Side-by-side Newton VBD and learned rollout
-PYTHONPATH=/path/to/newton uv run python \
+uv run python \
   examples/newton/nerd/render_rj45_nerd_comparison.py --device cuda
 ```
 
 By default, `example_rj45_nerd.py` compiles the checkpoint with
 `torch.compile(mode="reduce-overhead")` and warms every causal history length
-before timing; pass `--no-compile-model` for an eager baseline.
-`render_rj45_nerd_comparison.py` runs the checkpoint eagerly. Training and
-checkpoint serialization stay in FP32; the compiled runtime is just an
-inference-only view of the same saved model.
+before timing. Pass `--no-compile-model` for an eager baseline.
+`render_rj45_nerd_comparison.py` compiles and warms the checkpoint before
+measuring the live Newton deployment adapter. Training and checkpoint
+serialization stay in FP32. The compiled runtime is just an inference-only view
+of the same saved model.
 
 ![RJ45 NeRD scorecard](../../../docs/img/newton/rj45_nerd.png)
 
@@ -297,15 +334,18 @@ The scorecard separates model quality from inference performance:
 
 | Result | Checkpoint | Evaluation | Value |
 | --- | --- | --- | ---: |
-| Autoregressive accuracy | Trained, 100 epochs / 100K updates | 16 held-out trajectories, 319 predicted frames | 0.80 mm body-position RMSE |
-| Newton VBD runtime | Newton VBD | Per simulation step | 6.70 ms |
-| NeRD compiled runtime | NeRD with `torch.compile` | Per autoregressive step | 1.05 ms |
+| Autoregressive accuracy | Trained, 200 epochs / 200K updates | 16 held-out trajectories, 319 predicted frames | 0.59 mm body-position RMSE |
+| Newton VBD runtime | Newton VBD | Synchronized simulation step | 7.90 ms |
+| NeRD compiled runtime | NeRD with `torch.compile` | Synchronized live deployment step | 0.97 ms |
 
-The left and center panels use the fully trained checkpoint and show its
-319-step free-running accuracy and complete 100-epoch loss curve. The right
-panel compares the measured per-step runtime of Newton VBD and compiled NeRD.
-On the benchmark NVIDIA L40, compiled NeRD runs 6.4x faster per step than Newton
-VBD.
+The left and center panels use the fully trained checkpoint and show its 319-step
+free-running accuracy and complete 200-epoch loss curve. The right panel compares
+Newton VBD with the compiled NeRD live deployment adapter, synchronizing after
+every step for both paths. On the benchmark NVIDIA RTX PRO 6000 Blackwell
+Server Edition, the compiled deployment runs 8.2x faster. The video times the
+same synchronized operations but reports a rolling median from one deterministic
+rollout, so its displayed ratio is a separate single-rollout measurement rather
+than the scorecard benchmark.
 
 ![Newton VBD and NeRD RJ45 rollouts](../../../docs/img/newton/rj45_vbd_vs_nerd.gif)
 

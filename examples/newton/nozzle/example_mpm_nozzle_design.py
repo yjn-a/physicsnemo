@@ -29,8 +29,8 @@ lives in ``nozzle_scene.py``;
 PhysicsNeMo owns the reusable design loop in
 ``physicsnemo.experimental.integrations.newton.optimize_design``.
 
-Run (point PYTHONPATH at a Newton checkout, GPU recommended):
-    PYTHONPATH=/path/to/newton python example_mpm_nozzle_design.py
+Run from the PhysicsNeMo repository root (GPU recommended):
+    uv run python example_mpm_nozzle_design.py
 """
 
 from __future__ import annotations
@@ -51,11 +51,16 @@ from nozzle_scene import (
 )
 
 from physicsnemo.experimental.integrations.newton import (
+    DesignResult,
     DesignSurrogate,
     is_main_process,
     optimize_design,
     resolve_device,
 )
+
+# Objective substituted for a failed / non-finite design so the records and the
+# value handed to the optimizer always agree (see evaluate()).
+FAILED_DESIGN_SCORE = 10.0
 
 
 def make_options(args: argparse.Namespace) -> SimulationOptions:
@@ -74,15 +79,22 @@ def run(args: argparse.Namespace) -> str:
     """Run the active-learning inverse-design loop and write the nozzle report."""
     bounds = DesignBounds()
     opts = make_options(args)
-    measured: dict[
-        bytes, dict
-    ] = {}  # in-loop flow details, keyed by design, for an honest report
+    # Select the Warp device for the MPM solve. When --newton-device is unset,
+    # leave it as None so the solve runs on Warp's default device (GPU when one is
+    # visible), preserving the prior behavior; otherwise honor the requested arg
+    # (resolve_device also maps it to this rank's device under DistributedManager).
+    newton_device = (
+        str(resolve_device(args.newton_device))
+        if args.newton_device is not None
+        else None
+    )
+    measured: dict[bytes, dict] = {}  # in-loop flow details, keyed by design
     records: list[dict] = []  # append-ordered per-candidate metrics for the Pareto plot
 
     def evaluate(units: np.ndarray) -> np.ndarray:
         """The oracle: simulate each proposed design in Newton MPM -> objective."""
         designs = np.stack([unit_to_design(u, bounds) for u in units], axis=0)
-        metrics, details = evaluate_designs(designs, opts)
+        metrics, details = evaluate_designs(designs, opts, device=newton_device)
         for i, unit in enumerate(units):
             measured[np.asarray(unit, np.float32).tobytes()] = {
                 k: float(v[i]) for k, v in details.items()
@@ -93,10 +105,22 @@ def run(args: argparse.Namespace) -> str:
                     "flow_rate_norm": float(details["flow_rate_norm"][i]),
                     "flow_stability": float(details["flow_stability"][i]),
                     "flow_coverage": float(details["flow_coverage"][i]),
-                    "score": float(np.nan_to_num(metrics[i], nan=10.0)),
+                    "score": float(
+                        np.nan_to_num(
+                            metrics[i],
+                            nan=FAILED_DESIGN_SCORE,
+                            posinf=FAILED_DESIGN_SCORE,
+                            neginf=FAILED_DESIGN_SCORE,
+                        )
+                    ),
                 }
             )
-        return np.nan_to_num(metrics, nan=10.0, posinf=10.0, neginf=10.0)
+        return np.nan_to_num(
+            metrics,
+            nan=FAILED_DESIGN_SCORE,
+            posinf=FAILED_DESIGN_SCORE,
+            neginf=FAILED_DESIGN_SCORE,
+        )
 
     surrogate = DesignSurrogate.mlp(
         DESIGN_DIM,
@@ -165,7 +189,14 @@ def run(args: argparse.Namespace) -> str:
     return report
 
 
-def plot_report(result, profile_radii, profile_z, best_flow, target_flow, path):
+def plot_report(
+    result: DesignResult,
+    profile_radii: np.ndarray,
+    profile_z: np.ndarray,
+    best_flow: float,
+    target_flow: float,
+    path: Path,
+) -> None:
     """Scorecard: AL convergence, surrogate parity, optimized nozzle cross-section, flow vs target."""
     plt.switch_backend("Agg")
     green, blue, slate = "#76b900", "#2b6cb0", "#4a5568"
@@ -225,7 +256,12 @@ def plot_report(result, profile_radii, profile_z, best_flow, target_flow, path):
     plt.close(fig)
 
 
-def format_report(args, result, best_design, details) -> str:
+def format_report(
+    args: argparse.Namespace,
+    result: DesignResult,
+    best_design: np.ndarray,
+    details: dict[str, float],
+) -> str:
     """Render the Markdown report for the optimized nozzle design."""
     evals = args.bootstrap + args.rounds * args.num_worlds
     design_rows = "\n".join(
@@ -296,6 +332,12 @@ def parse_args() -> argparse.Namespace:
         "--torch-device",
         default="cpu",
         help="device for the tiny surrogate (Newton MPM uses the GPU)",
+    )
+    parser.add_argument(
+        "--newton-device",
+        default=None,
+        help="Warp device for the MPM solve, e.g. cpu or cuda:0 "
+        "(default: Warp's default device, the GPU when one is visible)",
     )
     parser.add_argument(
         "--save-pareto-data",

@@ -5,13 +5,15 @@ GPU-accelerated physics engine built on Warp.
 
 This API is experimental and may change as the integration matures.
 
-Newton owns the physical world and numerical time stepping. PhysicsNeMo owns the
-models and reusable physics-AI workflows. This optional integration connects
-them without moving live simulation state through the CPU.
+Newton owns the physical world and numerical time stepping.
+
+PhysicsNeMo owns the models and reusable physics-AI workflows.
+This optional integration connects them through live Warp-to-Torch views
+without an unnecessary device-to-host copy.
 
 Runnable examples live in [examples/newton](../../../../examples/newton). The
-experimental API guide is
-[docs/api/physicsnemo.experimental.integrations.newton.rst](../../../../docs/api/physicsnemo.experimental.integrations.newton.rst).
+experimental API guide is the
+[Newton integration documentation](https://docs.nvidia.com/physicsnemo/latest/physicsnemo/api/physicsnemo.experimental.integrations.newton.html).
 
 ## Mental model
 
@@ -36,7 +38,14 @@ PyTorch script does not know:
 | Differentiate through a Newton rollout | `differentiable_rollout` |
 | Train from trajectories and solver gradients | `BPTTSurrogate`, `trajectory_dataset` |
 | Use Newton as an optimization oracle | `DesignSurrogate`, `optimize_design` |
-| Learn and deploy a Newton step | `NeRDProblem`, `fit_nerd`, `TrainedNeRDModel` |
+| Describe reusable physical design variables | `physicsnemo.experimental.integrations.newton.DesignSpace` |
+| Share rigid geometry between Newton and neural features | `NewtonRigidObject`, `NewtonPrimitive`, `NewtonMesh` |
+| Optimize one shared design over grouped candidates | `optimize_grouped_design` |
+| Train candidate/action ranking within each group | `grouped_candidate_ranking_loss` |
+| Send only the best learned candidates to verification | `shortlist_grouped_candidates` |
+| Harvest and thin candidates along optimization paths | `GroupedDesignResult.trajectory_candidates`, `physicsnemo.experimental.integrations.newton.select_diverse_designs` |
+| Accept a learned proposal only after authoritative verification | `physicsnemo.experimental.integrations.newton.select_verified_design` |
+| Learn and deploy a Newton step | `NeRDProblem`, `NeRDControlInput`, `fit_nerd`, `TrainedNeRDModel` |
 | Scale a NeRD run | automatic trajectory sharding, global statistics, and DDP |
 
 Newton remains the reference solver during teacher generation and validation. A
@@ -65,6 +74,9 @@ env = NewtonEnv.from_example(
     observe=observe,
     substeps=4,
     collide_on_reset=True,
+    # This stock scene authors its ground-plane contacts once at reset and
+    # reuses them, so skip per-substep recollision.
+    collide_each_substep=False,
 )
 env.reset()
 trajectory = env.rollout(steps=60).observations
@@ -73,8 +85,13 @@ trajectory = env.rollout(steps=60).observations
 `NewtonEnv` owns reset, force clearing, collisions, substeps, solver calls, and
 state-buffer ping-pong. `from_example(...)` wraps the example through
 `from_scene(...)`, which resets from the scene's authored initial state and
-reuses supplied contacts by default; pass `collide_each_substep=True` when they
-must be refreshed. The observation remains plain application code.
+refreshes contacts before each substep when the scene exposes a collision
+pipeline. A one-shot contact is computed once (here, against the fixed ground
+plane at reset) and reused for the whole rollout instead of being recomputed
+every substep. Because this stock ball scene authors such contacts, pass
+`collide_each_substep=False` to skip per-substep recollision; for scenes whose
+contacts change during a step, leave it at its default (true when the scene has
+a collision pipeline). The observation remains plain application code.
 
 Inputs that must be reapplied after Newton clears forces can use
 `before_substep`:
@@ -121,9 +138,9 @@ The generic workflow separates four responsibilities:
 | Piece | Responsibility |
 | --- | --- |
 | advanced `NeRDStateCodec` | Read/write Newton state and define physical relative updates |
-| `NeRDProblem` | Reset and advance one application-specific teacher run |
-| `fit_nerd` / advanced `train_nerd` | Collect or consume trajectories and train |
-| `TrainedNeRDModel` | Evaluate, save/load, predict, and deploy a learned step |
+| `NeRDProblem` | Reset and advance one application-specific Newton teacher run |
+| `fit_nerd` / advanced `train_nerd` | Collect or consume trajectories, normalize them, and train |
+| `TrainedNeRDModel` | Evaluate, save/load, predict, and create a learned `NewtonStepModel` |
 
 The built-in codec factory supports joint, body, particle, and coupled
 particle/body state. A custom codec can expose any fixed-topology Newton state.
@@ -131,7 +148,14 @@ particle/body state. A custom codec can expose any fixed-topology Newton state.
 The common scene path is:
 
 ```python
-from physicsnemo.experimental.integrations.newton import NeRDProblem, fit_nerd
+from physicsnemo.experimental.integrations.newton import (
+    NeRDControlInput,
+    NeRDProblem,
+    fit_nerd,
+)
+
+
+control_input = NeRDControlInput("joint_f", per_world_shape=(2,))
 
 
 def randomize(env, rng):
@@ -145,31 +169,35 @@ def sample_inputs(rng, world_count, frame):
     ...
 
 
-def apply_inputs(env, inputs, frame, substep):
-    # Map those features into Newton controls, forces, targets, or materials.
-    ...
-
-
 problem = NeRDProblem.from_env(
     env,
     state_codec="auto",
     randomize=randomize,
     sample_inputs=sample_inputs,
-    apply_inputs=apply_inputs,
+    apply_inputs=control_input.apply,
 )
-trained = fit_nerd(problem, num_trajectories=10_000, num_frames=100)
+trained = fit_nerd(
+    problem,
+    num_trajectories=10_000,
+    steps=100,
+    dynamics_model="NeRDTransformer",
+)
 learned_step = trained.as_step_model(
     newton_model=env.model,
-    input_from_step=input_from_step,
+    input_from_step=control_input.from_step,
 )
 ```
 
 The integration intentionally does not prescribe what an input means. It can be
 torque, target pose, material features, per-body force, per-particle features,
-contact flags, or any example-defined tensor. A feedback controller can be
-captured by the callback. Runs with custom controllers, multiple solvers, or
-unusual frame logic can construct `NeRDProblem(codec, get_state, reset, advance,
-sample_inputs)` directly.
+contact flags, or any example-defined tensor. `NeRDControlInput` handles the
+common case where collection writes, and deployment reads, one named Newton
+control field. Other applications provide an `input_from_step` callback that
+returns the exact tensor shape used for training; returning the Newton `Control`
+object itself is not valid. A feedback controller can be captured by the
+callback. Runs with custom controllers, multiple solvers, or unusual frame logic
+can construct `NeRDProblem(codec, get_state, reset, advance, sample_inputs)`
+directly.
 
 Device placement is also optional: collection follows the Newton state, training
 follows the data, and an active distributed run uses its rank-local device.
@@ -181,28 +209,30 @@ Applications that already have trajectories use the same trainer:
 from physicsnemo.experimental.integrations.newton.nerd import NeRDDataset, train_nerd
 
 data = NeRDDataset(states=states, inputs=inputs, codec=codec)
-trained = train_nerd(data)
+trained = train_nerd(data, dynamics_model="NeRDTransformer")
 ```
 
 ## Model choices
 
-`dynamics_model="auto"` selects:
+Model selection is explicit:
 
-- `NeRDTransformer` for vector state, matching the causal Transformer used by
-  the NeRD paper;
-- `NeRDEntityTransformer` for entity state, with within-frame entity attention
-  and causal temporal attention.
+- use `dynamics_model="NeRDTransformer"` for vector state and the causal
+  Transformer architecture used by the NeRD paper;
+- use `dynamics_model="NeRDEntityTransformer"` for entity-token state, with
+  within-frame entity attention and causal temporal attention;
+- use `dynamics_model="FullyConnected"` for Markovian vector dynamics that do
+  not require temporal mixing.
 
-Both reuse PhysicsNeMo's attention and model infrastructure. The integration
-directly adapts those models and PhysicsNeMo's `FullyConnected`; a ready
+The integration directly adapts those PhysicsNeMo models. A ready
 `torch.nn.Module` or callable receiving `NeRDModelSpec` supports another
-architecture without guessing its constructor arguments.
+architecture without guessing its constructor arguments. The workflow never
+selects an architecture from the state shape.
 
 ```python
 trained = fit_nerd(
     problem,
     num_trajectories=10_000,
-    num_frames=100,
+    steps=100,
     dynamics_model="FullyConnected",
     model_kwargs={"layer_size": 192, "num_layers": 6},
 )
@@ -214,16 +244,16 @@ optional entity dimensions, then return the codec's relative-update shape.
 ## Deployment
 
 `trained.rollout(...)` free-runs without allocating Newton buffers.
-`trained.as_step_model(...)` returns a `NewtonStepModel` that reads and writes live Newton
-state. One learned call advances one learned frame, so a replacement deployment
-normally uses `substeps=1`.
+`trained.as_step_model(...)` returns a `NeRDStepModel` implementing the
+`NewtonStepModel` contract. It reads and writes live Newton state. One learned
+call advances one learned frame, so replacement deployment uses `substeps=1`.
 
 ```python
 learned_env = NewtonEnv.from_model(
     model,
     step_model=trained.as_step_model(
         newton_model=model,
-        input_from_step=input_from_step,
+        input_from_step=control_input.from_step,
     ),
     step_mode="replace",
     collisions=False,
@@ -238,11 +268,17 @@ body state after generalized-coordinate predictions. Custom codecs can be
 passed explicitly with `state_codec=...`. Keep collision detection enabled when
 the learned step or inputs callback consumes live contacts.
 
+Saved checkpoints include state-layout semantics such as normalized entity and
+joint labels, relative index order, topology, and field widths. Loading against
+a live Newton model rejects reordered or relabeled entities instead of silently
+applying predictions to the wrong physical objects.
+
 ## Other workflows
 
 | Goal | Entry point | Example |
 | --- | --- | --- |
 | Train from trajectories and Warp solver gradients | `differentiable_rollout`, `BPTTSurrogate` | [diffsim](../../../../examples/newton/diffsim) |
+| Co-design one shared design over task/control candidates | `optimize_grouped_design` | [gripper](../../../../examples/newton/gripper) |
 | Optimize when the solver is a black box | `optimize_design`, `DesignSurrogate` | [nozzle](../../../../examples/newton/nozzle) |
 | Replace a solver with learned dynamics | `fit_nerd`, `TrainedNeRDModel.as_step_model` | [nerd](../../../../examples/newton/nerd) |
 
@@ -276,4 +312,4 @@ CUDA backend matching the host, for example
 `pip install "nvidia-physicsnemo[cu12,newton]"`. From a source checkout, use
 `uv sync --extra cu12 --extra newton` to run the documented examples
 and renderers. The `newton` extra includes Newton's MuJoCo solver runtime
-without installing Newton's broader example suite.
+and its example/importer dependencies.

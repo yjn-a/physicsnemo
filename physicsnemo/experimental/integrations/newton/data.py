@@ -40,6 +40,12 @@ def field_to_torch(
     when no dtype/device conversion or clone is requested. Pass ``clone=True``
     only when a stable snapshot is required (for example a gradient buffer that
     the Warp tape will overwrite).
+
+    For Warp inputs the returned view inherits the source array's
+    ``requires_grad`` (and ``grad``), so a view of a differentiable Newton field
+    is itself autograd-tracked. Callers who need an inert data tensor should call
+    ``.detach()`` on the result; ``clone=True`` alone does not strip
+    ``requires_grad`` because ``clone`` stays in the autograd graph.
     """
 
     if isinstance(value, torch.Tensor):
@@ -48,11 +54,18 @@ def field_to_torch(
         tensor = wp.to_torch(value)
     else:
         tensor = torch.as_tensor(value)
+    source = tensor
     if dtype is not None and tensor.dtype != dtype:
         tensor = tensor.to(dtype=dtype)
     if device is not None:
         tensor = tensor.to(device=device)
-    return tensor.clone() if clone else tensor
+    # A dtype/device conversion that actually ran returns a fresh, non-aliasing
+    # tensor; cloning it again would be a redundant second allocation. ``.to()``
+    # returns ``self`` when no conversion was needed, so only skip the clone when
+    # the result no longer aliases the input.
+    if clone and tensor is source:
+        return tensor.clone()
+    return tensor
 
 
 def _assign_value(target: Any, value: Any) -> None:
@@ -74,7 +87,10 @@ def _assign_value(target: Any, value: Any) -> None:
         target.assign(value)
         return
     if isinstance(target, torch.Tensor):
-        with torch.no_grad():
+        # ``target`` may be a Torch view onto a Warp buffer (for example a
+        # BodyView sub-component slice of body_q/body_qd), so order this write on
+        # the same stream as prior Warp work, exactly like the wp.array branch.
+        with torch_warp_stream(target.device), torch.no_grad():
             target.copy_(
                 field_to_torch(value, dtype=target.dtype, device=target.device)
             )

@@ -26,7 +26,7 @@ The headline is broad BPTT proposal search. A fixed-target surrogate does not
 generalize, so this model is conditioned on the requested target and trained on
 a distribution of reachable targets. Once trained, it optimizes many launch
 starts together through the full learned flight without a simulator in the loop.
-Every reported proposal is then scored by real Newton physics. The example
+Every reported proposal is then scored by a full Newton simulation. The example
 measures held-out generalization directly: the real Newton miss after optimizing
 each held-out target's launch, and the surrogate-vs-Newton gradient cosine.
 
@@ -34,15 +34,15 @@ The example only declares the physics-specific pieces (how to sample a launch an
 a reachable target, the loss, the observation). PhysicsNeMo owns the rest, the
 differentiable-rollout bridge and the surrogate training/optimization loop.
 
-Run (point PYTHONPATH at a Newton checkout):
-    PYTHONPATH=/path/to/newton python example_diffsim_ball_surrogate_bptt.py
+Run from the PhysicsNeMo repository root:
+    uv run python examples/newton/diffsim/example_diffsim_ball_surrogate_bptt.py
 """
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -74,6 +74,14 @@ LAUNCH_STD = np.array([1.0, 2.0, 2.0], dtype=np.float32)
 LAUNCH_Y_CLIP = (1.0, 9.0)
 LAUNCH_Z_CLIP = (-8.0, 2.0)
 
+# Shared optimization defaults, kept here so the three ball scripts (this example,
+# analyze_diffsim_optimizers, render_diffsim_rollout) cannot silently drift apart.
+# BPTT_LR is the surrogate proposal-search learning rate; NEWTON_REFINE_STEPS /
+# NEWTON_REFINE_LR drive the full-Newton refinement.
+BPTT_LR = 0.08
+NEWTON_REFINE_STEPS = 19
+NEWTON_REFINE_LR = 0.05
+
 
 def observe_ball(state) -> torch.Tensor:
     """Observation = the ball's position and velocity (it has one particle)."""
@@ -91,7 +99,13 @@ def make_env(args: argparse.Namespace) -> NewtonEnv:
         substeps=args.substeps,
     )
     return NewtonEnv.from_scene(
-        scene, observe=observe_ball, requires_grad=True, collide_on_reset=True
+        scene,
+        observe=observe_ball,
+        requires_grad=True,
+        collide_on_reset=True,
+        # Newton authors this differentiable plane contact once; preserving that
+        # behavior keeps the benchmark's physics and timing directly comparable.
+        collide_each_substep=False,
     )
 
 
@@ -103,7 +117,27 @@ def feasible_launch(rng: np.random.Generator) -> np.ndarray:
     return v0.astype(np.float32)
 
 
-def ball_loss_fn(env: NewtonEnv, target: np.ndarray) -> Callable[[list], object]:
+def feasible_sobol_launches(count: int, *, seed: int) -> np.ndarray:
+    """Draw quasi-random starts from the same clipped launch distribution.
+
+    The first row is always the nominal launch so every proposal portfolio
+    retains the cold start. The remaining rows map a scrambled Sobol sequence
+    through the standard-normal inverse CDF before applying the same clipping as
+    :func:`feasible_launch`.
+    """
+    if count <= 0:
+        raise ValueError("count must be positive")
+    engine = torch.quasirandom.SobolEngine(dimension=3, scramble=True, seed=int(seed))
+    unit = engine.draw(count).clamp_(1.0e-6, 1.0 - 1.0e-6)
+    normal = torch.erfinv(2.0 * unit - 1.0) * np.sqrt(2.0)
+    starts = LAUNCH_MEAN + normal.numpy().astype(np.float32) * LAUNCH_STD
+    starts[:, 1] = np.clip(starts[:, 1], *LAUNCH_Y_CLIP)
+    starts[:, 2] = np.clip(starts[:, 2], *LAUNCH_Z_CLIP)
+    starts[0] = LAUNCH_MEAN
+    return starts.astype(np.float32)
+
+
+def ball_loss_fn(env: NewtonEnv, target: np.ndarray) -> Callable[[list[Any]], Any]:
     """Build the Warp scalar loss = squared distance of the final ball position to
     ``target``. This is the same physics objective the teacher harvests gradients
     of and Newton refinement optimizes, so the surrogate learns the real task."""
@@ -124,23 +158,21 @@ def ball_loss_fn(env: NewtonEnv, target: np.ndarray) -> Callable[[list], object]
     return loss_fn
 
 
-def newton_final_position(
-    env: NewtonEnv, launch: np.ndarray, horizon: int
-) -> np.ndarray:
+def newton_final_position(env: NewtonEnv, launch: np.ndarray, steps: int) -> np.ndarray:
     """Roll ``launch`` out in Newton (forward only) and return the final ball
     position. Used both to define reachable targets and to score the real miss of
     a surrogate-chosen launch."""
     env.reset(particle_qd=np.asarray(launch, np.float32).reshape(1, 3))
-    final = field_to_torch(env.rollout(horizon).final_state.particle_q)[0]
+    final = field_to_torch(env.rollout(steps).final_state.particle_q)[0]
     return final.detach().cpu().numpy().astype(np.float32)
 
 
 def reachable_target(
-    env: NewtonEnv, rng: np.random.Generator, horizon: int
+    env: NewtonEnv, rng: np.random.Generator, steps: int
 ) -> np.ndarray:
     """A reachable target is the real Newton final position of a feasible launch,
     so by construction some launch lands exactly there."""
-    return newton_final_position(env, feasible_launch(rng), horizon)
+    return newton_final_position(env, feasible_launch(rng), steps)
 
 
 def teacher_batch(
@@ -164,11 +196,11 @@ def teacher_batch(
 
     def sample(_index: int) -> TeacherSample:
         launch = feasible_launch(rng)
-        target = reachable_target(env, rng, args.horizon)
+        target = reachable_target(env, rng, args.steps)
         env.reset(particle_qd=launch.reshape(1, 3))
         rollout = differentiable_rollout(
             env,
-            rollout_steps=args.horizon,
+            steps=args.steps,
             loss_fn=ball_loss_fn(env, target),
             field="particle_qd",
         )
@@ -186,7 +218,7 @@ def teacher_batch(
 
 
 def surrogate_inputs(params: torch.Tensor, batch):
-    """Build the ball state and target conditioning seen by the surrogate."""
+    """Build the ball state and target inputs seen by the surrogate."""
     target = batch.task_data["target"].to(params)
     start = batch.states[:, 0, :3].to(params)
     initial = torch.cat((start, params), dim=-1)
@@ -213,7 +245,7 @@ def build_surrogate(env: NewtonEnv, args: argparse.Namespace):
     surrogate = BPTTSurrogate(
         state_dim=6,
         param_dim=3,
-        cond_dim=3,
+        input_dim=3,
         to_inputs=surrogate_inputs,
         task_loss=surrogate_task_loss,
         hidden_dim=args.hidden_dim,
@@ -258,19 +290,21 @@ def heldout_generalization(
     per_target: list[dict] = []
     plans: list[dict] = []
     for k in range(args.heldout_targets):
-        target = reachable_target(env, rng, args.horizon)
+        target = reachable_target(env, rng, args.steps)
         batch = single_target_batch(held_out, target)
+        starts = feasible_sobol_launches(args.opt_samples, seed=args.seed + 600_000 + k)
         plan = surrogate.optimize_multistart(
             batch,
             starts=args.opt_samples,
+            initial_params=starts,
             steps=args.opt_steps,
-            lr=0.08,
+            lr=BPTT_LR,
             seed=args.seed + 600_000 + k,
         )
         best = np.asarray(plan["best_params"], np.float32).reshape(-1)
 
         # REAL miss = || Newton final position of the surrogate-chosen launch - T ||.
-        final = newton_final_position(env, best, args.horizon)
+        final = newton_final_position(env, best, args.steps)
         miss = float(np.linalg.norm(final - target))
 
         # Surrogate-vs-Newton gradient cosine for this target at the start launch.
@@ -321,17 +355,17 @@ def target_gradient_cosine(
     env.reset(particle_qd=np.asarray(launch, np.float32).reshape(1, 3))
     rollout = differentiable_rollout(
         env,
-        rollout_steps=args.horizon,
+        steps=args.steps,
         loss_fn=ball_loss_fn(env, target),
         field="particle_qd",
     )
     newton_grad = rollout.adjoint[0].reshape(-1).float()
 
     # Surrogate gradient through the frozen network for the same launch and target.
+    # ``batch`` is built by single_target_batch(held_out, target), so its conditioned
+    # target already matches ``target`` (float32, shape (1, 3)); head(1).to(device)
+    # carries it to the surrogate's device unchanged.
     one = batch.head(1).to(surrogate.device)
-    one.task_data["target"] = torch.as_tensor(
-        target, dtype=torch.float32, device=surrogate.device
-    ).reshape(1, 3)
     params = (
         torch.as_tensor(launch, dtype=torch.float32)
         .reshape(1, 3)
@@ -354,7 +388,7 @@ def newton_loss_for_target(
     used to revalidate the surrogate's choice in Newton."""
 
     def loss(params: np.ndarray) -> float:
-        final = newton_final_position(env, np.asarray(params, np.float32), args.horizon)
+        final = newton_final_position(env, np.asarray(params, np.float32), args.steps)
         return float(((final - target) ** 2).sum())
 
     return loss
@@ -394,7 +428,7 @@ def run(args: argparse.Namespace) -> str:
         out_dir = Path(args.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "ball_surrogate_bptt_report.md").write_text(report, encoding="utf-8")
-        png = out_dir / "ball_surrogate_bptt.png"
+        png = out_dir / "diffsim_ball_scorecard.png"
         plot_report(
             surrogate.history,
             showcase_plan,
@@ -432,10 +466,12 @@ def _format_report(fit: dict, evaluate: dict, optimize: dict, validate: dict) ->
         f"| train adjoint cosine | {value('train_adjoint_cosine_mean')} |\n"
         f"| held-out rollout RMSE | {value('rollout_rmse')} |\n"
         f"| held-out adjoint cosine (mean/min) | {value('adjoint_cosine_mean')} / {value('adjoint_cosine_min')} |\n"
-        f"| surrogate task loss (start -> best) | {value('initial_task_loss')} -> {value('best_task_loss')} |\n"
-        f"| Newton objective (start -> surrogate-chosen) | {value('newton_initial_loss')} -> {value('newton_optimized_loss')} |\n"
+        f"| winning candidate's surrogate objective (initial -> best) | {value('initial_task_loss')} -> {value('best_task_loss')} |\n"
+        f"| Newton squared-distance objective (initial -> surrogate-chosen) | {value('newton_initial_loss')} -> {value('newton_optimized_loss')} |\n"
         f"| Newton objective improved? | {metrics.get('newton_improved', 'n/a')} |\n"
-        f"| gradient eval speedup (Newton tape -> surrogate) | {value('gradient_eval_speedup')}x |\n"
+        f"| amortized gradient-throughput ratio "
+        f"(Newton teacher -> surrogate batch {value('surrogate_grad_batch_size')}) | "
+        f"{value('gradient_eval_throughput_ratio')}x |\n"
         f"| optimization (no simulator in loop) | {value('opt_steps')} steps / {value('opt_ms')} ms |\n"
         f"| teacher ms / sample | {value('teacher_ms_per_sample')} |\n"
     )
@@ -448,7 +484,7 @@ def _append_generalization(report: str, generalization: dict) -> str:
         + "\n## Held-out target generalization\n\n"
         + "| metric | value |\n| --- | ---: |\n"
         + f"| held-out targets | {generalization['heldout_targets']} |\n"
-        + f"| mean real Newton miss | {generalization['mean_real_miss']:.4g} |\n"
+        + f"| mean real Newton miss distance [m] | {generalization['mean_real_miss']:.4g} |\n"
         + f"| mean gradient cosine | {generalization['mean_cosine']:.4g} |\n"
         + f"| min gradient cosine | {generalization['min_cosine']:.4g} |\n"
     )
@@ -491,10 +527,11 @@ def plot_report(train_history, optimize, validate, generalization, path):
     )
     ax[0, 1].set(
         title=(
-            f"BPTT through surrogate ({optimize.get('starts', 1)} starts, no simulator)"
+            "Pointwise best BPTT candidate "
+            f"({optimize.get('starts', 1)} starts, no simulator)"
         ),
         xlabel="step",
-        ylabel="best terminal task loss",
+        ylabel="minimum terminal objective across starts",
     )
 
     bars = ax[1, 0].bar(
@@ -504,7 +541,8 @@ def plot_report(train_history, optimize, validate, generalization, path):
     )
     ax[1, 0].bar_label(bars, fmt="%.3g")
     ax[1, 0].set(
-        title="Revalidated in Newton (held-out target)", ylabel="physics objective"
+        title="Revalidated in Newton (held-out target)",
+        ylabel="squared-distance objective [m²]",
     )
 
     cos_mean = float(generalization["mean_cosine"])
@@ -537,12 +575,14 @@ def parse_args() -> argparse.Namespace:
         description="Newton differentiable-ball target-conditioned surrogate (BPTT)"
     )
     parser.add_argument(
-        "--output-dir", type=Path, default=Path(__file__).parent / "outputs" / "ball"
+        "--output-dir",
+        type=Path,
+        default=Path(__file__).resolve().parents[3] / "docs" / "img" / "newton",
     )
     parser.add_argument("--samples", type=int, default=128)
     parser.add_argument("--val-samples", type=int, default=32)
     parser.add_argument("--epochs", type=int, default=600)
-    parser.add_argument("--horizon", type=int, default=36)
+    parser.add_argument("--steps", type=int, default=36)
     parser.add_argument("--substeps", type=int, default=None)
     parser.add_argument("--hidden-dim", type=int, default=192)
     parser.add_argument("--depth", type=int, default=4)
@@ -552,7 +592,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--newton-device", default="cpu")
     parser.add_argument("--torch-device", default="cpu")
-    return parser.parse_args()
+    args = parser.parse_args()
+    for flag, value in (
+        ("--samples", args.samples),
+        ("--val-samples", args.val_samples),
+        ("--epochs", args.epochs),
+        ("--steps", args.steps),
+        ("--opt-steps", args.opt_steps),
+        ("--opt-samples", args.opt_samples),
+        ("--heldout-targets", args.heldout_targets),
+    ):
+        if value <= 0:
+            parser.error(f"{flag} must be positive")
+    return args
 
 
 if __name__ == "__main__":

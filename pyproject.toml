@@ -321,16 +321,15 @@ uq-extras = [
     "gpytorch>=1.11",
 ]
 
-# Newton integration, MuJoCo solver runtime, and bundled-example dependencies.
+# Newton integration and canonical bundled-example dependencies.
 # Newton itself remains optional; importing
 # physicsnemo.experimental.integrations.newton does not import Newton at runtime.
 newton = [
-    "newton[sim]>=1.2.0",
-    "usd-core>=25.5,<26.5 ; platform_machine != 'aarch64' and python_version < '3.14'",
-    "usd-exchange>=2.2.0 ; platform_machine == 'aarch64' and python_version < '3.13'",
-    "imgui-bundle>=1.92.0",
+    "newton[examples]>=1.2.0",
+    # Newton 1.2.x does not install USD on Python 3.14. Remove this dependency
+    # once Newton provides Python 3.14 USD support through its own extra.
+    "usd-core>=26.5,<27; python_version == '3.14'",
     "matplotlib>=3.10.8",
-    "pyglet>=2.1.6,<3",
 ]
 
 # Use case specific dependency groups.
@@ -430,6 +429,8 @@ NeRDEntityTransformer = "physicsnemo.experimental.models.nerd:NeRDEntityTransfor
 
 # MLP
 FullyConnected = "physicsnemo.models.mlp:FullyConnected"
+PointNetEncoder = "physicsnemo.models.pointnet:PointNetEncoder"
+PointNetMLP = "physicsnemo.models.pointnet:PointNetMLP"
 
 # Pangu
 Pangu = "physicsnemo.models.pangu:Pangu"

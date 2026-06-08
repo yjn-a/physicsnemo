@@ -24,20 +24,27 @@ to keep ``import physicsnemo.experimental.integrations.newton`` working without 
 from __future__ import annotations
 
 import importlib
+import importlib.util
 from typing import Any
+
+from physicsnemo.core.version_check import is_package_available
 
 
 def require_newton() -> Any:
     """Import and return Newton, raising a helpful error if it is unavailable."""
 
-    try:
-        return importlib.import_module("newton")
-    except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency.
-        if exc.name != "newton":
-            raise
+    # Use the central availability check (MOD-011) instead of a bare
+    # try/except for detection, but keep the integration-specific install
+    # hint. Fall back to find_spec so an editable/metadata-less install is
+    # still recognized, mirroring physicsnemo.core.version_check.OptionalImport.
+    available = is_package_available("newton") or (
+        importlib.util.find_spec("newton") is not None
+    )
+    if not available:  # pragma: no cover - optional dependency.
         raise RuntimeError(
             "Newton is required for physicsnemo.experimental.integrations.newton runtime use. "
             "Install it with `uv sync --extra newton`, or install PhysicsNeMo "
             "with the Newton extra plus the CUDA backend matching your system "
             '(for example, `pip install "nvidia-physicsnemo[cu12,newton]"`).'
-        ) from exc
+        )
+    return importlib.import_module("newton")

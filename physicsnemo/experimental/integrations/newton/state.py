@@ -34,6 +34,12 @@ The goal is clarity over generality: one obvious accessor per state family
 (particles, rigid bodies, and articulation joints). Every property is a live
 view. Reading does not copy data, and setters write into the live simulation
 buffers.
+
+The velocity/coordinate vocabulary differs across families on purpose: joints
+expose generalized ``coordinates``/``velocities`` because ``joint_q`` mixes
+linear and angular degrees of freedom, while bodies deliberately expose split
+``linear_velocities``/``angular_velocities``/``spatial_velocities`` (and no plain
+``velocities``) to force the caller to be explicit about linear vs. spatial.
 """
 
 from __future__ import annotations
@@ -53,6 +59,10 @@ class ParticleView:
 
     Covers particle systems, soft bodies, MPM, and fluids. Wraps
     ``state.particle_q`` / ``state.particle_qd``.
+
+    Setters mutate simulation state in place under ``no_grad`` and are not
+    connected to Torch autograd or the Warp tape; for gradient-based use go
+    through ``differentiable_rollout`` / ``env.reset(field=...)`` instead.
     """
 
     def __init__(self, state: Any) -> None:
@@ -86,15 +96,22 @@ class BodyView:
     """Pose and spatial velocity of rigid bodies (and rod/cable segments, which
     Newton models as rigid bodies). Wraps ``state.body_q`` (a 7-vector transform
     ``[px, py, pz, qx, qy, qz, qw]``) and ``state.body_qd`` (a 6-vector spatial
-    velocity ``[vx, vy, vz, wx, wy, wz]``), splitting both into named parts."""
+    velocity ``[vx, vy, vz, wx, wy, wz]``), splitting both into named parts.
+
+    Setters mutate simulation state in place under ``no_grad`` and are not
+    connected to Torch autograd or the Warp tape; for gradient-based use go
+    through ``differentiable_rollout`` / ``env.reset(field=...)`` instead."""
 
     def __init__(self, state: Any) -> None:
         self._state = state
 
     @property
     def transforms(self) -> torch.Tensor:
-        """Full body transforms, shape ``(num_bodies, 7)`` = position + quaternion."""
-        return field_to_torch(self._state.body_q)
+        """Full body transforms, shape ``(num_bodies, 7)`` = position + quaternion (zero-copy)."""
+        transforms = field_to_torch(self._state.body_q)
+        if transforms.ndim != 2 or transforms.shape[1] != 7:
+            raise ValueError("state.body_q must have shape [bodies, 7]")
+        return transforms
 
     @transforms.setter
     def transforms(self, value: Any) -> None:
@@ -123,8 +140,11 @@ class BodyView:
 
     @property
     def spatial_velocities(self) -> torch.Tensor:
-        """Full spatial velocities, shape ``(num_bodies, 6)`` = linear + angular."""
-        return field_to_torch(self._state.body_qd)
+        """Full spatial velocities, shape ``(num_bodies, 6)`` = linear + angular (zero-copy)."""
+        spatial_velocities = field_to_torch(self._state.body_qd)
+        if spatial_velocities.ndim != 2 or spatial_velocities.shape[1] != 6:
+            raise ValueError("state.body_qd must have shape [bodies, 6]")
+        return spatial_velocities
 
     @spatial_velocities.setter
     def spatial_velocities(self, value: Any) -> None:
@@ -157,7 +177,11 @@ class BodyView:
 
 class JointView:
     """Generalized (joint-space) coordinates of an articulation. Wraps
-    ``state.joint_q`` (joint coordinates) and ``state.joint_qd`` (joint speeds)."""
+    ``state.joint_q`` (joint coordinates) and ``state.joint_qd`` (joint speeds).
+
+    Setters mutate simulation state in place under ``no_grad`` and are not
+    connected to Torch autograd or the Warp tape; for gradient-based use go
+    through ``differentiable_rollout`` / ``env.reset(field=...)`` instead."""
 
     def __init__(self, state: Any) -> None:
         self._state = state
@@ -187,15 +211,15 @@ class JointView:
 
 
 def particles(state: Any) -> ParticleView:
-    """Return a :class:`ParticleView` over a particle/continuum Newton state."""
+    """Return a ``ParticleView`` over a particle/continuum Newton state."""
     return ParticleView(state)
 
 
 def bodies(state: Any) -> BodyView:
-    """Return a :class:`BodyView` over a rigid-body (or rod/cable) Newton state."""
+    """Return a ``BodyView`` over a rigid-body (or rod/cable) Newton state."""
     return BodyView(state)
 
 
 def joints(state: Any) -> JointView:
-    """Return a :class:`JointView` over an articulation's joint-space state."""
+    """Return a ``JointView`` over an articulation's joint-space state."""
     return JointView(state)

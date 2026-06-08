@@ -35,13 +35,14 @@ import time
 import types
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
 import newton
 import numpy as np
 import torch
 import warp as wp
-from newton.examples.contacts.example_contacts_rj45_plug import Example as RJ45Scene
+from _rj45_common import load_rj45_scene, smoothstep
 
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.experimental.integrations.newton import (
@@ -63,7 +64,7 @@ def _rank_world_size() -> tuple[int, int]:
     return 0, 1
 
 
-def make_scene(device: str) -> RJ45Scene:
+def make_scene(device: str) -> Any:
     """Build the RJ45 plug scene headless on this rank's device."""
     wp.set_device(device)
     viewer = newton.viewer.ViewerNull(num_frames=1)
@@ -71,16 +72,11 @@ def make_scene(device: str) -> RJ45Scene:
     viewer.picking = types.SimpleNamespace(
         pick_body=wp.array([-1], dtype=int, device=wp.get_device())
     )
-    scene = RJ45Scene(viewer)
+    scene = load_rj45_scene()[0](viewer)
     viewer.picking = types.SimpleNamespace(
         pick_body=wp.array([-1], dtype=int, device=scene.model.device)
     )
     return scene
-
-
-def _smoothstep(value: float) -> float:
-    value = min(max(value, 0.0), 1.0)
-    return value * value * (3.0 - 2.0 * value)
 
 
 def _local_count(global_count: int, rank: int, world_size: int) -> int:
@@ -110,13 +106,13 @@ def _local_dataset_counts(args: argparse.Namespace) -> tuple[int, int]:
 def collect_teacher(
     args: argparse.Namespace,
     device: str,
-) -> tuple[RJ45Scene, NeRDBodyStateCodec, torch.Tensor, torch.Tensor, float]:
+) -> tuple[Any, NeRDBodyStateCodec, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Collect this rank's shard of randomized contact-rich VBD trajectories."""
     rank, world_size = _rank_world_size()
     local_training_count, local_validation_count = _local_dataset_counts(args)
     trajectory_count = local_training_count + local_validation_count
     rng = np.random.default_rng(args.seed + rank * 1_000_003)
-    all_states, all_commands, step_ms = [], [], []
+    all_states, all_commands, all_step_ms = [], [], []
     scene = make_scene(device)
     codec = NeRDBodyStateCodec(scene.model)
     rest = np.asarray(scene._rest_pos, dtype=np.float32)
@@ -145,14 +141,15 @@ def collect_teacher(
             device=device,
         )
         commands = np.empty((args.frames, 6), dtype=np.float32)
+        step_ms = np.empty(args.frames, dtype=np.float64)
         previous_delta = np.zeros(3, dtype=np.float32)
 
         for frame in range(args.frames):
             phase = frame / max(args.frames - 1, 1)
-            progress = _smoothstep(min(phase * 1.25, 1.0))
+            progress = smoothstep(min(phase * 1.25, 1.0))
             wobble = np.sin(2.0 * np.pi * phase + phase_shift)
             alignment = (
-                1.0 - _smoothstep(min(phase * 4.0, 1.0)) if insertion_focused else 1.0
+                1.0 - smoothstep(min(phase * 4.0, 1.0)) if insertion_focused else 1.0
             )
             delta = np.asarray(
                 (
@@ -168,32 +165,23 @@ def collect_teacher(
             start = time.perf_counter()
             scene.step()
             wp.synchronize()
-            step_ms.append((time.perf_counter() - start) * 1000.0)
+            step_ms[frame] = (time.perf_counter() - start) * 1000.0
             states[frame].copy_(codec.read(scene.state_0)[0])
             commands[frame] = np.concatenate((delta, delta - previous_delta))
             previous_delta = delta
 
         all_states.append(states)
         all_commands.append(commands)
+        all_step_ms.append(step_ms)
         if rank == 0:
             print(f"teacher trajectory {trajectory + 1}/{trajectory_count} on rank 0")
 
-    warm = step_ms[len(step_ms) // 4 :] or step_ms
-    teacher_total_ms = torch.tensor(
-        float(np.sum(warm)), dtype=torch.float64, device=torch.device(device)
-    )
-    teacher_step_count = torch.tensor(
-        len(warm), dtype=torch.float64, device=torch.device(device)
-    )
-    if world_size > 1:
-        torch.distributed.all_reduce(teacher_total_ms)
-        torch.distributed.all_reduce(teacher_step_count)
     return (
         scene,
         codec,
         torch.stack(all_states),
         torch.as_tensor(np.stack(all_commands), device=device),
-        float(teacher_total_ms / teacher_step_count),
+        torch.as_tensor(np.stack(all_step_ms), device=device),
     )
 
 
@@ -222,7 +210,7 @@ def _model_kwargs(args: argparse.Namespace) -> dict:
 
 @dataclass
 class RJ45Evaluation:
-    """Fully autoregressive body-position accuracy and timing."""
+    """Fully autoregressive accuracy and synchronized deployment latency."""
 
     body_rmse_mm: float
     tracked_body_rmse_mm: float
@@ -236,15 +224,63 @@ class RJ45Evaluation:
 
     @property
     def speedup(self) -> float:
-        """Return the analytical-to-learned step-time ratio."""
+        """Return the synchronized VBD-to-NeRD step-latency ratio."""
         return self.teacher_step_ms / max(self.nerd_step_ms, 1.0e-9)
+
+
+def _benchmark_nerd_step(
+    trained: TrainedNeRDModel,
+    scene: Any,
+    states: torch.Tensor,
+    inputs: torch.Tensor,
+    *,
+    device: str,
+) -> torch.Tensor:
+    """Measure live NeRD deployment with the same per-step sync as VBD."""
+    step_model = trained.as_step_model(
+        newton_model=scene.model,
+        device=device,
+    )
+    step_model.codec.write(scene.state_0, states[0, 0].unsqueeze(0))
+    step_model.reset()
+    for frame in range(inputs.shape[1]):
+        step_model.step_with_inputs(
+            scene.state_0,
+            scene.state_0,
+            inputs[0, frame : frame + 1],
+            dt=scene.frame_dt,
+        )
+    wp.synchronize()
+
+    step_ms = []
+    for trajectory in range(states.shape[0]):
+        step_model.codec.write(scene.state_0, states[trajectory, 0].unsqueeze(0))
+        wp.synchronize()
+        step_model.reset()
+        for frame in range(inputs.shape[1]):
+            start = time.perf_counter()
+            step_model.step_with_inputs(
+                scene.state_0,
+                scene.state_0,
+                inputs[trajectory, frame : frame + 1],
+                dt=scene.frame_dt,
+            )
+            wp.synchronize()
+            step_ms.append((time.perf_counter() - start) * 1000.0)
+
+    return torch.tensor(
+        [float(np.sum(step_ms)), len(step_ms)],
+        dtype=torch.float64,
+        device=device,
+    )
 
 
 def evaluate_rj45(
     trained: TrainedNeRDModel,
+    scene: Any,
     states: torch.Tensor,
     inputs: torch.Tensor,
-    teacher_step_ms: float,
+    teacher_step_ms: torch.Tensor,
     *,
     tracked_body: int,
     device: str,
@@ -263,23 +299,12 @@ def evaluate_rj45(
     total_square = torch.zeros((), device=device)
     tracked_square = torch.zeros((), device=device)
     finite_count = torch.zeros((), dtype=torch.int64, device=device)
-    step_time = torch.zeros(2, dtype=torch.float64, device=device)
     for trajectory in range(states.shape[0]):
-        if torch.device(device).type != "cpu":
-            torch.accelerator.synchronize(device)
-        start = time.perf_counter()
         prediction = trained.rollout(
             states[trajectory : trajectory + 1, 0],
             inputs[trajectory : trajectory + 1],
             device=device,
         )[0]
-        if torch.device(device).type != "cpu":
-            torch.accelerator.synchronize(device)
-        step_time += torch.tensor(
-            [(time.perf_counter() - start) * 1000.0, frame_count - 1],
-            dtype=torch.float64,
-            device=device,
-        )
         finite = bool(torch.isfinite(prediction).all())
         finite_count += int(finite)
         if finite:
@@ -293,6 +318,17 @@ def evaluate_rj45(
             total_square.fill_(float("inf"))
             tracked_square.fill_(float("inf"))
 
+    step_time = _benchmark_nerd_step(
+        trained,
+        scene,
+        states,
+        inputs,
+        device=device,
+    )
+    teacher_samples = teacher_step_ms[:, 1:]
+    teacher_time = torch.stack(
+        (teacher_samples.sum(), teacher_samples.new_tensor(teacher_samples.numel()))
+    )
     counts = torch.tensor(
         [states.shape[0], states.shape[0] * (frame_count - 1)],
         dtype=torch.int64,
@@ -305,6 +341,7 @@ def evaluate_rj45(
             total_square,
             tracked_square,
             finite_count,
+            teacher_time,
             step_time,
             counts,
         ):
@@ -319,7 +356,7 @@ def evaluate_rj45(
         tracked_body_rmse_mm=float(torch.sqrt(tracked_square / max(step_count * 3, 1)))
         * 1000.0,
         final_body_rmse_mm=float(rmse_by_frame[-1]) * 1000.0,
-        teacher_step_ms=teacher_step_ms,
+        teacher_step_ms=float(teacher_time[0] / teacher_time[1].clamp_min(1.0)),
         nerd_step_ms=float(step_time[0] / step_time[1].clamp_min(1.0)),
         rollout_frames=frame_count - 1,
         held_out_trajectories=trajectory_count,
@@ -342,8 +379,8 @@ def format_report(evaluation: RJ45Evaluation, trained: TrainedNeRDModel) -> str:
         ("plug-position RMSE vs VBD (mm)", f"{evaluation.tracked_body_rmse_mm:.4f}"),
         ("finite held-out trajectories", f"{evaluation.finite_fraction * 100:.0f}%"),
         ("VBD teacher step (ms)", f"{evaluation.teacher_step_ms:.2f}"),
-        ("NeRD step (ms)", f"{evaluation.nerd_step_ms:.2f}"),
-        ("per-step speedup", f"{evaluation.speedup:.1f}x"),
+        ("NeRD live deployment step (ms)", f"{evaluation.nerd_step_ms:.2f}"),
+        ("synchronized per-step speedup", f"{evaluation.speedup:.1f}x"),
     ]
     table = "\n".join(f"| {label} | {value} |" for label, value in rows)
     return (
@@ -372,6 +409,7 @@ def run(args: argparse.Namespace) -> str:
         commands[:local_training_count],
         commands[local_training_count:],
     )
+    held_teacher_step_ms = teacher_step_ms[local_training_count:]
     entity_weights = torch.ones(states.shape[2], dtype=torch.float32, device=device)
     entity_index = codec.indices[0].to(device)
     plug = int(torch.nonzero(entity_index == scene._plug_body).item())
@@ -407,9 +445,10 @@ def run(args: argparse.Namespace) -> str:
     )
     evaluation = evaluate_rj45(
         inference,
+        scene,
         held_states,
         held_commands[:, 1:],
-        teacher_step_ms,
+        held_teacher_step_ms,
         tracked_body=plug,
         device=device,
     )
@@ -467,13 +506,23 @@ def plot_report(evaluation, history, path: Path) -> None:
         yscale="log",
     )
 
+    inference_mode = history.get("inference_compile_mode", "eager")
+    nerd_label = (
+        "NeRD rigid-body\ntrained checkpoint"
+        if inference_mode == "eager"
+        else "NeRD rigid-body\ntorch.compile"
+    )
     bars = axes[2].bar(
-        ["VBD teacher", "NeRD rigid-body\ntrained checkpoint"],
+        ["VBD teacher", nerd_label],
         [evaluation.teacher_step_ms, evaluation.nerd_step_ms],
         color=[slate, green],
     )
     axes[2].bar_label(bars, fmt="%.2f")
-    axes[2].set(title="Per-step cost", ylabel="ms / step", yscale="log")
+    axes[2].set(
+        title="Synchronized per-step latency",
+        ylabel="ms / step",
+        yscale="log",
+    )
     axes[2].text(
         0.5,
         0.92,
@@ -516,7 +565,7 @@ def _apply_full(args: argparse.Namespace) -> argparse.Namespace:
     args.temporal_depth = 4
     args.num_heads = 6
     args.head_hidden = 256
-    args.epochs = 100
+    args.epochs = 200
     args.steps_per_epoch = 1000
     args.batch_size = 128
     return args

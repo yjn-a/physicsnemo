@@ -32,10 +32,15 @@ the final prediction.
 The causal blocks are a compact port of nanoGPT: a learned token projection and a
 learned positional embedding, pre-norm blocks using
 :class:`physicsnemo.nn.TimmSelfAttention` with native causal attention, a final
-LayerNorm and latent projection, and a small two-layer ReLU output head. The
-reference NeRD network is the same nanoGPT-style causal transformer, so this
-stays faithful while reusing PhysicsNeMo's attention layer and
-:class:`~physicsnemo.core.Module` base for ``.mdlus`` checkpointing.
+LayerNorm, and a small two-layer ReLU output head. The nanoGPT-style causal
+transformer mirrors the reference NeRD network, so this stays faithful while
+reusing PhysicsNeMo's attention layer and :class:`~physicsnemo.core.Module` base
+for ``.mdlus`` checkpointing. One deliberate addition sits between ``ln_f`` and
+the head: a bias-free ``feature_proj`` linear that over-parameterizes (factors)
+the head's input map. Because no nonlinearity separates it from the head's first
+linear, it adds no inference-time representational capacity over a single linear,
+but it is kept on purpose for its effect on training dynamics and to match the
+reference parameter count, so it is not part of stock nanoGPT.
 """
 
 from __future__ import annotations
@@ -115,24 +120,27 @@ class NeRDTransformer(Module):
         Per-token input feature width (state embedding + actuation + conditioning).
     prediction_dim : int
         Per-token output width (the per-DoF delta the caller integrates).
-    context_frames : int, optional, default=10
+    context_frames : int
         History window length :math:`h` the caller feeds at deployment.
-    block_size : int, optional, default=32
+        Defaults to 10.
+    block_size : int
         Maximum sequence length the positional embedding supports
-        (:math:`\geq` ``context_frames``).
-    n_layer : int, optional, default=6
-        Number of causal transformer blocks.
-    n_head : int, optional, default=12
-        Number of attention heads (must divide ``n_embd``).
-    n_embd : int, optional, default=192
-        Token embedding width.
-    head_hidden : int, optional, default=64
-        Hidden width of the two-layer output head.
-    dropout : float, optional, default=0.0
+        (:math:`\geq` ``context_frames``). Defaults to 32.
+    n_layer : int
+        Number of causal transformer blocks. Defaults to 6.
+    n_head : int
+        Number of attention heads (must divide ``n_embd``). Defaults to 12.
+    n_embd : int
+        Token embedding width. Defaults to 192.
+    head_hidden : int
+        Hidden width of the two-layer output head. Defaults to 64.
+    dropout : float
         Dropout probability used in attention, the MLP, and the embedding sum.
-    bias : bool, optional, default=False
+        Defaults to 0.
+    bias : bool
         Whether Transformer block linear layers and LayerNorms carry a bias. The
         input projection and output MLP retain biases, matching the NeRD reference.
+        Defaults to false.
 
     Forward
     -------
@@ -231,6 +239,8 @@ class NeRDTransformer(Module):
     def forward(self, tokens: Float[Tensor, "b t f"]) -> Float[Tensor, "b t p"]:
         """Predict a dynamics delta for every token in the causal history."""
         time_count = tokens.shape[1]
+        if time_count == 0:
+            raise ValueError("sequence length must be at least 1")
         if time_count > self.block_size:
             raise ValueError(
                 f"sequence length {time_count} exceeds block_size {self.block_size}"

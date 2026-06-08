@@ -26,7 +26,7 @@ Then choose an example by the question you want to answer:
    * - How do I read Newton state and learn gradients through a solver?
      - The differentiable ball example
    * - How do I optimize a design when the solver is a black box?
-     - The MPM nozzle example
+     - The articulated gripper or MPM nozzle example
    * - How do I learn a Newton solver replacement?
      - The NeRD Cartpole and RJ45 cable examples
 
@@ -40,5 +40,6 @@ problem, the PhysicsNeMo API, runnable commands, and the evaluation contract.
 
    examples/newton/README.rst
    examples/newton/diffsim/README.rst
+   examples/newton/gripper/README.rst
    examples/newton/nozzle/README.rst
    examples/newton/nerd/README.rst

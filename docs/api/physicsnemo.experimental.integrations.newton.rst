@@ -9,7 +9,7 @@ This optional integration connects `Newton
 <https://github.com/newton-physics/newton>`_, a GPU-accelerated physics engine built
 on Warp, to PhysicsNeMo's models and physics-AI workflows.
 
-The API lives under :mod:`physicsnemo.experimental` and may change as the
+The API lives under ``physicsnemo.experimental`` and may change as the
 integration matures.
 
 Newton owns the physical world and numerical time stepping. PhysicsNeMo owns the
@@ -26,7 +26,9 @@ Install the published package with the CUDA backend matching the host:
     pip install "nvidia-physicsnemo[cu12,newton]"  # CUDA 12
     pip install "nvidia-physicsnemo[cu13,newton]"  # CUDA 13
 
-Use ``nvidia-physicsnemo[newton]`` only when the default/CPU backend is intended.
+Use ``nvidia-physicsnemo[newton]`` when the default PyPI Torch backend is
+intended and the PhysicsNeMo CUDA/RAPIDS extras are not needed. This does not
+guarantee a CPU-only Torch installation.
 The same ``newton`` extra includes Newton's MuJoCo solver runtime plus the
 dependencies used by the bundled source examples and renderers.
 
@@ -36,7 +38,7 @@ From a PhysicsNeMo checkout:
 
     uv sync --extra cu12 --extra newton
 
-Nothing in :mod:`physicsnemo.experimental.integrations.newton` imports Newton at module load
+Nothing in ``physicsnemo.experimental.integrations.newton`` imports Newton at module load
 time. PhysicsNeMo therefore remains usable without the optional runtime.
 Operations that need Newton raise a focused installation error when it is absent.
 
@@ -52,7 +54,7 @@ The libraries solve different parts of the problem:
       - Responsibility
     * - Newton
       - Build physical worlds, detect contacts, and advance state with a selected
-        GPU solver
+        solver on the configured device
     * - PyTorch
       - Provide tensors, neural-network primitives, autograd, losses, and
         optimizers
@@ -87,14 +89,15 @@ improve numerical stability and contact resolution, but cost more.
 collision pipeline selected by the application.
 
 When built with :meth:`NewtonEnv.from_scene`, reset starts from the scene's
-authored ``state_0`` or first ``states`` entry and reuses supplied contacts by
-default. Pass ``collide_each_substep=True`` when a scene needs contacts refreshed
-as it advances.
+authored ``state_0`` or first ``states`` entry. When the scene exposes a
+collision pipeline, contacts are refreshed before every solver substep by
+default. Pass ``collide_each_substep=False`` only when a scene intentionally
+authors reusable one-shot contacts.
 
 Why this goes beyond plain PyTorch
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-PhysicsNeMo models are normal :class:`torch.nn.Module` objects. The added value
+PhysicsNeMo models are normal ``torch.nn.Module`` objects. The added value
 is the tested physics-AI layer around them:
 
 .. list-table::
@@ -113,6 +116,13 @@ is the tested physics-AI layer around them:
       - :class:`BPTTSurrogate`
     * - Simulator-as-oracle optimization
       - :class:`DesignSurrogate` and :func:`optimize_design`
+    * - Shared-design optimization over task/control candidates
+      - :class:`~physicsnemo.experimental.integrations.newton.design_space.DesignSpace`,
+        :class:`~physicsnemo.experimental.integrations.newton.design_space.DesignRegularizer`, and
+        :func:`optimize_grouped_design`
+    * - Candidate-action supervision and simulator shortlisting
+      - :func:`grouped_candidate_ranking_loss` and
+        :func:`shortlist_grouped_candidates`
     * - Learned Newton step collection, training, evaluation, and deployment
       - :class:`NeRDProblem`, :func:`fit_nerd`, and
         :class:`TrainedNeRDModel`
@@ -122,6 +132,74 @@ is the tested physics-AI layer around them:
 
 Newton remains the teacher and validation reference. A learned model replaces a
 solver only when the user explicitly deploys it through :class:`NewtonStepModel`.
+
+Reusable design spaces
+----------------------
+
+The solver-independent
+:mod:`physicsnemo.experimental.integrations.newton.design_space` module defines
+named physical variables, normalized/physical transforms, integer realization,
+Sobol sampling, stable schema fingerprints, and composable constraints.
+:func:`optimize_grouped_design` accepts a
+:class:`~physicsnemo.experimental.integrations.newton.design_space.DesignSpace` directly and stores it in
+the returned :class:`GroupedDesignResult`.
+
+Exact symmetry should be represented by sharing one variable while constructing
+multiple parts. For designs that permit controlled asymmetry, compose a
+:class:`~physicsnemo.experimental.integrations.newton.design_space.SimilarityConstraint` with
+:class:`~physicsnemo.experimental.integrations.newton.design_space.DesignRegularizer`.
+
+:meth:`GroupedDesignResult.trajectory_candidates` exposes proposals from
+throughout every optimization path, rather than only the final endpoints.
+Combine it with
+:func:`~physicsnemo.experimental.integrations.newton.design_space.select_diverse_designs` before expensive
+verification. Group labels and required anchor indices can retain coverage
+across every optimizer trajectory even when global surrogate scores are
+imperfect. Then use
+:func:`~physicsnemo.experimental.integrations.newton.design_space.select_verified_design` to accept a
+proposal only after it beats a measured incumbent.
+
+For problems with controls, poses, or other candidate actions,
+:func:`grouped_candidate_ranking_loss` teaches a surrogate to rank candidates
+within each task group. :func:`shortlist_grouped_candidates` then selects a
+small, ordered set for authoritative simulation. In a sense, this verifies surrogate-proposed actions 
+instead of performing a hidden exhaustive search.
+
+Reusable rigid geometry
+-----------------------
+
+:class:`NewtonRigidObject` describes named compound geometry independently of
+an application scene. Parts may be analytic :class:`NewtonPrimitive` shapes or
+PhysicsNeMo triangle meshes wrapped by :class:`NewtonMesh`. The same definition
+provides an additive mass estimate, bounds, stable fingerprints, area-weighted
+point-cloud sampling, and lazy construction of Newton collision shapes.
+
+The mass value is an additive estimate: primitive and closed-mesh part volumes
+are summed and multiplied by the object's density. Overlapping compound parts
+are therefore counted more than once. :func:`add_rigid_object_shapes` applies
+that density to Newton shapes by default and rejects an explicitly supplied
+shape configuration with a conflicting density.
+
+.. code-block:: python
+
+    from physicsnemo.experimental.integrations.newton import (
+        NewtonPrimitive,
+        NewtonRigidObject,
+    )
+
+    object_geometry = NewtonRigidObject(
+        "compound_part",
+        density=420.0,
+        parts=(
+            NewtonPrimitive("box", (0.04, 0.03, 0.05)),
+            NewtonPrimitive("sphere", (0.02,), position=(0.03, 0.0, 0.02)),
+        ),
+    )
+    point_cloud = object_geometry.sample_surface(512, seed=7)
+
+Use :meth:`NewtonRigidObject.from_mesh` with a ``physicsnemo.mesh.Mesh`` loaded
+or generated through PhysicsNeMo. Newton
+remains optional until :func:`add_rigid_object_shapes` is called.
 
 Your first rollout
 ------------------
@@ -150,6 +228,8 @@ state as a Torch observation, and advances 60 frames:
         observe=observe,
         substeps=4,
         collide_on_reset=True,
+        # This stock scene authors one-shot plane contacts.
+        collide_each_substep=False,
     )
     initial = env.reset()
     rollout = env.rollout(steps=60)
@@ -230,8 +310,10 @@ Choose a workflow
       - :func:`differentiable_rollout`, :class:`BPTTSurrogate`
       - :doc:`/examples/newton/diffsim/README`
     * - Optimize with a solver that is a black box
-      - :func:`optimize_design`, :class:`DesignSurrogate`
-      - :doc:`/examples/newton/nozzle/README`
+      - :func:`optimize_design`, :class:`DesignSurrogate`,
+        :func:`optimize_grouped_design`
+      - :doc:`/examples/newton/gripper/README`,
+        :doc:`/examples/newton/nozzle/README`
     * - Replace a Newton solver step with learned dynamics
       - :class:`NeRDProblem`, :func:`fit_nerd`
       - :doc:`/examples/newton/nerd/README`
@@ -289,7 +371,14 @@ inputs:
 
 .. code-block:: python
 
-    from physicsnemo.experimental.integrations.newton import NeRDProblem, fit_nerd
+    from physicsnemo.experimental.integrations.newton import (
+        NeRDControlInput,
+        NeRDProblem,
+        fit_nerd,
+    )
+
+
+    control_input = NeRDControlInput("joint_f", per_world_shape=(2,))
 
 
     def randomize(env, rng):
@@ -303,28 +392,28 @@ inputs:
         ...
 
 
-    def apply_inputs(env, inputs, frame, substep):
-        # Map those features into Newton controls, forces, targets, or materials.
-        ...
-
-
     problem = NeRDProblem.from_env(
         env,
         state_codec="auto",
         randomize=randomize,
         sample_inputs=sample_inputs,
-        apply_inputs=apply_inputs,
+        apply_inputs=control_input.apply,
     )
     trained = fit_nerd(
         problem,
         num_trajectories=10_000,
-        num_frames=100,
+        steps=100,
+        dynamics_model="NeRDTransformer",
     )
 
 Inputs are deliberately application-defined. They may be torques, target poses,
 material properties, commands, per-body forces, per-particle features, contact
 flags, or any other tensor. A state-feedback policy may be captured by the
-callback. Passing no sampler trains autonomous dynamics.
+callback. :class:`NeRDControlInput` provides matched collection and deployment
+callbacks for the common case of a named Newton control field. A custom
+``input_from_step`` callback must return the same per-world or entity-aligned
+tensor shape used during training; returning the Newton ``Control`` object is
+not valid. Passing no sampler trains autonomous dynamics.
 
 The advanced :func:`~physicsnemo.experimental.integrations.newton.nerd.nerd_state_codec`
 factory supports joint, body, particle, and coupled particle/body state. A
@@ -345,7 +434,7 @@ and trainer directly:
     )
 
     data = NeRDDataset(states=states, inputs=inputs, codec=codec)
-    trained = train_nerd(data)
+    trained = train_nerd(data, dynamics_model="NeRDTransformer")
 
 This is the flexibility boundary: the example owns physical meaning; the
 library handles shape validation, normalization, causal windows, distributed
@@ -359,16 +448,18 @@ override that placement.
 Choosing a model
 ~~~~~~~~~~~~~~~~
 
-``dynamics_model="auto"`` selects
-:class:`~physicsnemo.experimental.models.nerd.NeRDTransformer` for vector state and
-:class:`~physicsnemo.experimental.models.nerd.NeRDEntityTransformer` for entity-token state.
-The first matches the causal Transformer used by the NeRD paper. The second
-mixes entities within each frame and then applies causal temporal attention.
-Both reuse PhysicsNeMo attention and model infrastructure.
+Model selection is explicit. Choose
+``dynamics_model="NeRDTransformer"`` for vector state and the causal Transformer
+architecture used by the NeRD paper. Choose
+``dynamics_model="NeRDEntityTransformer"`` for entity-token state, with
+within-frame entity attention followed by causal temporal attention. Choose
+``dynamics_model="FullyConnected"`` for Markovian vector dynamics that do not
+require temporal mixing. The workflow does not infer an architecture from the
+state shape.
 
 The workflow directly adapts the ``NeRDTransformer``,
 ``NeRDEntityTransformer``, and ``FullyConnected`` PhysicsNeMo registry models.
-It also accepts a ready :class:`torch.nn.Module` or a callable receiving
+It also accepts a ready ``torch.nn.Module`` or a callable receiving
 :class:`~physicsnemo.experimental.integrations.newton.nerd.NeRDModelSpec`. Use a callable for another architecture so its
 constructor mapping stays explicit. For example, a Markovian vector-state
 problem can use PhysicsNeMo's standard MLP:
@@ -378,7 +469,7 @@ problem can use PhysicsNeMo's standard MLP:
     trained = fit_nerd(
         problem,
         num_trajectories=10_000,
-        num_frames=100,
+        steps=100,
         dynamics_model="FullyConnected",
         model_kwargs={
             "layer_size": 192,
@@ -400,13 +491,14 @@ compares the learned rollout against Newton. Applications can supply physical
 metrics for mixed units or task-specific quantities.
 
 ``trained.rollout(...)`` evaluates without allocating Newton buffers.
-``trained.as_step_model(...)`` returns a live learned :class:`NewtonStepModel`:
+``trained.as_step_model(...)`` returns a live :class:`NeRDStepModel` that
+implements the :class:`NewtonStepModel` contract:
 
 .. code-block:: python
 
     learned_step = trained.as_step_model(
         newton_model=model,
-        input_from_step=lambda state, control, contacts, dt: control.features,
+        input_from_step=control_input.from_step,
     )
     learned_env = NewtonEnv.from_model(
         model,
@@ -435,7 +527,7 @@ automatically shard teacher work, compute global normalization and
 active-channel statistics, divide the configured global batch across ranks, and
 train with Distributed Data Parallel.
 
-Initialize :class:`~physicsnemo.distributed.DistributedManager` before building
+Initialize ``physicsnemo.distributed.DistributedManager`` before building
 Newton objects, use :func:`resolve_device` for rank-local device placement, and guard
 one-off outputs with :func:`is_main_process`.
 
@@ -502,11 +594,43 @@ Learning workflows
 
 .. autofunction:: optimize_design
 
+.. autoclass:: GroupedDesignResult
+    :members:
+
+.. autofunction:: optimize_grouped_design
+
+.. autofunction:: grouped_candidate_ranking_loss
+
+.. autofunction:: shortlist_grouped_candidates
+
 .. autofunction:: optimize_field_in_newton
 
 .. autofunction:: optimize_field_in_newton_multistart
 
 .. autofunction:: trajectory_dataset
+
+Design-space schemas and selection
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Named design variables, constraints, diverse candidate selection, and
+verification gates are documented in
+:doc:`physicsnemo.experimental.integrations.newton.design_space`.
+
+Geometry workflows
+~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: NewtonPrimitive
+    :members:
+
+.. autoclass:: NewtonMesh
+    :members:
+
+.. autoclass:: NewtonRigidObject
+    :members:
+
+.. autofunction:: rigid_object_fingerprint
+
+.. autofunction:: add_rigid_object_shapes
 
 Learned Newton steps
 ~~~~~~~~~~~~~~~~~~~~
@@ -520,6 +644,12 @@ Learned Newton steps
 .. autofunction:: fit_nerd
 
 .. autoclass:: TrainedNeRDModel
+    :members:
+
+.. autoclass:: NeRDControlInput
+    :members:
+
+.. autoclass:: NeRDStepModel
     :members:
 
 .. autoclass:: NewtonStepModel
@@ -596,11 +726,10 @@ not re-exported from the package root.
 
 .. important::
 
-    :func:`capture_frame` requires a **CUDA** viewer device. Newton's
-    ``ViewerGL.get_frame`` reads frames back through GL/CUDA interop, so a
-    non-CUDA viewer device segfaults when CUDA is available. Build the model on
-    CUDA (for example, pass ``--newton-device cuda``) so the viewer runs on CUDA;
-    :func:`capture_frame` raises a clear error rather than segfaulting otherwise.
+    Newton releases before 1.2.2 can segfault when ``ViewerGL.get_frame`` reads
+    from a CPU viewer on a host where CUDA is available. For those releases,
+    :func:`~physicsnemo.experimental.integrations.newton.visualization.capture_frame`
+    raises a clear error first; build the model on CUDA or upgrade Newton.
 
 .. currentmodule:: physicsnemo.experimental.integrations.newton.visualization
 

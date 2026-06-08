@@ -24,7 +24,7 @@ front highlighted and the chosen best design starred.
 The two plotted axes (flow-error and cv) are two of the four terms in the design
 objective (coverage and a manufacturability penalty also enter), so the 2D
 non-dominated front is a PROJECTION of the full trade-off, not the full Pareto
-set. Coverage is encoded as marker size so the projection is honest.
+set.
 
 Run:
     python plot_pareto.py
@@ -78,7 +78,6 @@ def plot_pareto(
     flow: np.ndarray,
     cv: np.ndarray,
     coverage: np.ndarray,
-    scores: np.ndarray,
     target: float,
     bootstrap: int,
     num_worlds: int,
@@ -192,12 +191,19 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     """Load saved nozzle evaluations and write the Pareto-front plot."""
     args = parse_args()
+    if not Path(args.pareto_data).exists():
+        print(
+            f"[plot_pareto] {args.pareto_data} not found. Run the example with "
+            "--save-pareto-data first, e.g.\n"
+            "    uv run python examples/newton/nozzle/example_mpm_nozzle_design.py "
+            "--save-pareto-data"
+        )
+        return 1
     data = np.load(args.pareto_data)
     plot_pareto(
         flow=data["flow_rate_norm"],
         cv=data["flow_stability"],
         coverage=data["flow_coverage"],
-        scores=data["scores"],
         target=float(data["target"]),
         bootstrap=int(data["bootstrap"]),
         num_worlds=int(data["num_worlds"]),
