@@ -302,7 +302,6 @@ your own simulator-trained design problems:
 | `DesignRegularizer` | Composable simplicity, smoothness, and similarity terms |
 | `NewtonPrimitive`, `NewtonMesh`, `NewtonRigidObject` | Shared neural and Newton geometry |
 | `Mesh.sample_random_points` | Area- or volume-weighted mesh sampling |
-| `normalize_point_clouds` | Point normalization with retained physical context |
 | `PointNetEncoder`, `PointNetMLP` | Model-zoo point-set models |
 | `grouped_candidate_ranking_loss` | Supervision for grouped pose or action ranking |
 | `optimize_grouped_design` | Differentiable shared-design optimization |

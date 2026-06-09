@@ -21,21 +21,17 @@ This module provides two categories of functionality:
 Both capabilities are also accessible as methods on
 :class:`~physicsnemo.mesh.mesh.Mesh`:
 ``sample_random_points()``, ``sample_random_points_on_cells()``, and
-``sample_data_at_points()``. :func:`normalize_point_clouds` centers and
-isotropically scales batched samples while returning the centroid and radius
-needed as global neural-model context.
+``sample_data_at_points()``.
 
 .. code:: python
 
     from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
-    from physicsnemo.mesh.sampling import normalize_point_clouds
 
     mesh = sphere_icosahedral.load(subdivisions=3)
 
     # Sample 10000 random points on the surface
     sampled_points = mesh.sample_random_points(10000)
-    normalized, centroid, radius = normalize_point_clouds(sampled_points)
-    print(normalized.shape)  # (10000, 3)
+    print(sampled_points.shape)  # (10000, 3)
 
     # Interpolate data at arbitrary query points
     import torch

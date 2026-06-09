@@ -25,7 +25,6 @@ import torch
 
 from physicsnemo.mesh.mesh import Mesh
 from physicsnemo.mesh.sampling import (
-    normalize_point_clouds,
     sample_random_points,
     sample_random_points_on_cells,
 )
@@ -95,40 +94,6 @@ def assert_on_device(tensor: torch.Tensor, expected_device: str) -> None:
     assert actual_device == expected_device, (
         f"Device mismatch: tensor is on {actual_device!r}, expected {expected_device!r}"
     )
-
-
-def test_normalize_point_clouds_preserves_batch_context(device):
-    points = torch.tensor(
-        [
-            [[1.0, 2.0, 3.0], [3.0, 2.0, 3.0]],
-            [[-2.0, 0.0, 1.0], [-2.0, 4.0, 1.0]],
-        ],
-        device=device,
-    )
-
-    normalized, centroids, radii = normalize_point_clouds(points)
-
-    assert normalized.shape == points.shape
-    assert centroids.shape == (2, 3)
-    assert radii.shape == (2, 1)
-    torch.testing.assert_close(normalized.mean(dim=1), torch.zeros_like(centroids))
-    torch.testing.assert_close(
-        torch.linalg.vector_norm(normalized, dim=-1).amax(dim=-1),
-        torch.ones(2, device=device),
-    )
-    torch.testing.assert_close(
-        normalized * radii[:, None] + centroids[:, None],
-        points,
-    )
-
-
-def test_normalize_point_clouds_handles_degenerate_cloud():
-    points = torch.full((2, 7, 3), 4.0)
-    normalized, centroids, radii = normalize_point_clouds(points)
-
-    assert torch.equal(normalized, torch.zeros_like(points))
-    assert torch.equal(centroids, torch.full((2, 3), 4.0))
-    assert torch.all(radii > 0.0)
 
 
 ### Test Fixtures ###
@@ -399,6 +364,14 @@ class TestRandomSampling:
 
 class TestMeasureWeightedRandomSampling:
     """Tests for fixed-size sampling over a complete mesh."""
+
+    def test_uses_cached_cell_measures(self):
+        mesh = create_simple_mesh(3, 2)
+        assert mesh._cache.get(("cell", "areas"), None) is None
+
+        sample_random_points(mesh, 8)
+
+        assert mesh._cache.get(("cell", "areas"), None) is not None
 
     def test_reproducible_fixed_size_sampling(self):
         mesh = create_simple_mesh(3, 2)

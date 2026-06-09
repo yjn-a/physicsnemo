@@ -612,9 +612,27 @@ Learning workflows
 Design-space schemas and selection
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Named design variables, constraints, diverse candidate selection, and
-verification gates are documented in
-:doc:`physicsnemo.experimental.integrations.newton.design_space`.
+.. autoclass:: DesignVariable
+    :members:
+
+.. autoclass:: DesignSpace
+    :members:
+
+.. autoclass:: SimilarityConstraint
+    :members:
+
+.. autoclass:: SmoothnessConstraint
+    :members:
+
+.. autoclass:: DesignRegularizer
+    :members:
+
+.. autoclass:: VerifiedDesignSelection
+    :members:
+
+.. autofunction:: select_diverse_designs
+
+.. autofunction:: select_verified_design
 
 Geometry workflows
 ~~~~~~~~~~~~~~~~~~

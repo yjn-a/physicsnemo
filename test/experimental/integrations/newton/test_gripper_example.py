@@ -137,3 +137,23 @@ def test_gripper_dataset_cache_key_tracks_simulation_inputs() -> None:
         poses=poses,
         options=options,
     )
+
+
+def test_gripper_surrogate_features_normalize_each_point_set() -> None:
+    module = _load_gripper_example()
+    poses = module.generate_pose_candidates(2, seed=7)
+
+    point_clouds, contexts = module.surrogate_feature_table(
+        poses,
+        num_points=32,
+        seed=7,
+    )
+
+    assert point_clouds.shape == (len(module.OBJECTS), 2, 32, 3)
+    assert contexts.shape == (len(module.OBJECTS), 2, 11)
+    np.testing.assert_allclose(point_clouds.mean(axis=-2), 0.0, atol=1.0e-6)
+    np.testing.assert_allclose(
+        np.linalg.norm(point_clouds, axis=-1).max(axis=-1),
+        1.0,
+        atol=1.0e-6,
+    )

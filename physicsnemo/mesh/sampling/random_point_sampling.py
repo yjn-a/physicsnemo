@@ -27,40 +27,6 @@ if TYPE_CHECKING:
     from physicsnemo.mesh.mesh import Mesh
 
 
-def normalize_point_clouds(
-    points: Float[torch.Tensor, "... n_points n_dims"],
-    *,
-    eps: float = 1.0e-8,
-) -> tuple[
-    Float[torch.Tensor, "... n_points n_dims"],
-    Float[torch.Tensor, "... n_dims"],
-    Float[torch.Tensor, "... 1"],
-]:
-    """Center and isotropically scale one or more point clouds.
-
-    The final two dimensions must be ``(points, coordinates)``. The returned
-    centroids and radii preserve translation and scale for use as explicit
-    global conditioning features in geometry-aware neural models.
-    """
-    if eps <= 0.0:
-        raise ValueError("eps must be positive")
-    if not torch.compiler.is_compiling():
-        if points.ndim < 2:
-            raise ValueError(
-                "points must have shape (..., n_points, n_dims); "
-                f"got {tuple(points.shape)}"
-            )
-        if points.shape[-2] == 0 or points.shape[-1] == 0:
-            raise ValueError("point clouds must contain points and coordinates")
-        if not torch.isfinite(points).all():
-            raise ValueError("points must be finite")
-    centroids = points.mean(dim=-2)
-    centered = points - centroids.unsqueeze(-2)
-    radii = torch.linalg.vector_norm(centered, dim=-1).amax(dim=-1, keepdim=True)
-    safe_radii = radii.clamp_min(eps)
-    return centered / safe_radii.unsqueeze(-1), centroids, safe_radii
-
-
 def sample_random_points_on_cells(
     mesh: "Mesh",
     cell_indices: Sequence[int] | Int[torch.Tensor, " n_samples"] | None = None,
@@ -92,7 +58,7 @@ def sample_random_points_on_cells(
         - alpha < 1.0: Concentrates samples toward vertices and edges
     generator : torch.Generator, optional
         Random generator used when ``alpha=1``. This enables reproducible
-        sampling without modifying global Torch random state.
+        sampling without modifying global PyTorch random state.
 
     Returns
     -------
@@ -149,7 +115,8 @@ def sample_random_points_on_cells(
     n_samples = len(cell_indices)
 
     ### Sample from Gamma(alpha, 1) distribution and normalize to get Dirichlet
-    # When alpha=1, Gamma(1,1) is equivalent to Exponential(1), which is more efficient
+    # For alpha=1, Gamma(1, 1) is Exponential(1). Use the inverse-CDF
+    # transform -log(U) so the caller-provided generator controls the draws.
     if alpha == 1.0:
         uniform = torch.rand(
             (n_samples, mesh.n_manifold_dims + 1),
@@ -162,7 +129,7 @@ def sample_random_points_on_cells(
         )
     else:
         if generator is not None:
-            raise ValueError("generator is only supported when alpha=1.0")
+            raise ValueError("generator is only supported when alpha=1.0.")
         if torch.compiler.is_compiling():
             raise NotImplementedError(
                 f"alpha={alpha!r} is not supported under torch.compile.\n"
@@ -211,16 +178,31 @@ def sample_random_points(
         Number of points to return.
     generator : torch.Generator, optional
         Random generator for reproducible cell and barycentric sampling.
+
+    Returns
+    -------
+    Float[torch.Tensor, "num_samples n_spatial_dims"]
+        Sampled point coordinates. Each row lies within one mesh cell.
+
+    Raises
+    ------
+    ValueError
+        If ``num_samples`` is not positive, the mesh has no cells, or the cell
+        measures are non-finite or sum to zero.
+
+    Examples
+    --------
+    >>> from physicsnemo.mesh.primitives.surfaces import sphere_icosahedral
+    >>> mesh = sphere_icosahedral.load(subdivisions=2)
+    >>> points = sample_random_points(mesh, 1000)
+    >>> points.shape
+    torch.Size([1000, 3])
     """
     if num_samples <= 0:
         raise ValueError("num_samples must be positive")
     if mesh.n_cells == 0:
         raise ValueError("mesh must contain at least one cell")
-    vertices = mesh.points[mesh.cells]
-    relative_vectors = vertices[:, 1:] - vertices[:, :1]
-    from physicsnemo.mesh.geometry import compute_cell_areas  # noqa: PLC0415
-
-    measures = compute_cell_areas(relative_vectors)
+    measures = mesh.cell_areas
     if not torch.compiler.is_compiling():
         if not bool(torch.isfinite(measures).all()):
             raise ValueError("mesh cell measures must be finite")

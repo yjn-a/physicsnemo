@@ -23,7 +23,6 @@ This module provides functions for sampling points on meshes, including:
 """
 
 from physicsnemo.mesh.sampling.random_point_sampling import (
-    normalize_point_clouds,
     sample_random_points,
     sample_random_points_on_cells,
 )

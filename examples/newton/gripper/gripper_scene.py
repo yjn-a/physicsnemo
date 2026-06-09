@@ -47,7 +47,6 @@ from physicsnemo.experimental.integrations.newton import (
 from physicsnemo.mesh import Mesh
 from physicsnemo.mesh.primitives.procedural import lumpy_sphere
 from physicsnemo.mesh.primitives.surfaces import octahedron_surface
-from physicsnemo.mesh.sampling import normalize_point_clouds
 
 SEGMENTS_PER_FINGER = 5
 FINGER_COUNT = 2
@@ -751,7 +750,11 @@ def surrogate_feature_table(
         num_points=num_points,
         seed=seed,
     )
-    normalized, centroids, radii = normalize_point_clouds(torch.as_tensor(raw_points))
+    point_tensor = torch.as_tensor(raw_points)
+    centroids = point_tensor.mean(dim=-2)
+    centered = point_tensor - centroids[..., None, :]
+    radii = torch.linalg.vector_norm(centered, dim=-1).amax(dim=-1).clamp_min(1.0e-8)
+    normalized = centered / radii[..., None, None]
     pose_context = np.asarray(
         [
             [
@@ -774,7 +777,7 @@ def surrogate_feature_table(
     context = np.concatenate(
         (
             centroids.numpy() / 0.16,
-            np.log(radii.numpy().clip(1.0e-6) / 0.05),
+            np.log(radii.numpy().clip(1.0e-6) / 0.05)[..., None],
             mass_context,
             pose_context,
         ),

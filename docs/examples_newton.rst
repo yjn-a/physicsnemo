@@ -38,6 +38,7 @@ problem, the PhysicsNeMo API, runnable commands, and the evaluation contract.
    :caption: Examples: Newton
    :name: Examples: Newton
 
+   api/physicsnemo.experimental.integrations.newton.rst
    examples/newton/README.rst
    examples/newton/diffsim/README.rst
    examples/newton/gripper/README.rst
