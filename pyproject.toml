@@ -321,6 +321,17 @@ uq-extras = [
     "gpytorch>=1.11",
 ]
 
+# Newton integration and canonical bundled-example dependencies.
+# Newton itself remains optional; importing
+# physicsnemo.experimental.integrations.newton does not import Newton at runtime.
+newton = [
+    "newton[examples]>=1.2.0",
+    # Newton 1.2.x does not install USD on Python 3.14. Remove this dependency
+    # once Newton provides Python 3.14 USD support through its own extra.
+    "usd-core>=26.5,<27; python_version == '3.14'",
+    "matplotlib>=3.10.8",
+]
+
 # Use case specific dependency groups.
 gnns = [
     "torch_geometric",
@@ -412,8 +423,14 @@ BiStrideMeshGraphNet = "physicsnemo.models.meshgraphnet:BiStrideMeshGraphNet"
 MeshGraphKAN = "physicsnemo.models.meshgraphnet:MeshGraphKAN"
 HybridMeshGraphNet = "physicsnemo.models.meshgraphnet:HybridMeshGraphNet"
 
+# NeRD (Neural Robot Dynamics)
+NeRDTransformer = "physicsnemo.experimental.models.nerd:NeRDTransformer"
+NeRDEntityTransformer = "physicsnemo.experimental.models.nerd:NeRDEntityTransformer"
+
 # MLP
 FullyConnected = "physicsnemo.models.mlp:FullyConnected"
+PointNetEncoder = "physicsnemo.models.pointnet:PointNetEncoder"
+PointNetMLP = "physicsnemo.models.pointnet:PointNetMLP"
 
 # Pangu
 Pangu = "physicsnemo.models.pangu:Pangu"
