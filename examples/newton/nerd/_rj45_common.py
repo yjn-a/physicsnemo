@@ -16,13 +16,10 @@
 
 """Shared helpers for the RJ45 NeRD example and its renderer.
 
-These two sibling scripts (``example_rj45_nerd.py`` and
-``render_rj45_nerd_comparison.py``) are run directly, so they import this module
-by name via the script directory on ``sys.path``. Only the genuinely identical
-pieces live here: the lazy USD-backed scene loader (with its actionable ``pxr``
-guard) and the ``_smoothstep`` insertion-progress shaping. Each script still owns
-its own scene construction and command generation, which legitimately differ
-between training and rendering.
+The training script uses a replicated headless scene, while the renderer uses
+Newton's interactive single-world example. Both are run directly and import
+this module by name via the script directory on ``sys.path``. Only their shared
+lazy renderer scene loader and insertion-progress shaping live here.
 """
 
 from __future__ import annotations

@@ -27,11 +27,15 @@ import pytest
 import torch
 
 from physicsnemo.experimental.integrations.newton import (
+    NeRDBodyHeadingFrame,
     NeRDControlInput,
+    NeRDFixedFrame,
     NeRDProblem,
+    NeRDRigidContactInput,
     NeRDStepModel,
     NeRDTrainingConfig,
     TrainedNeRDModel,
+    concatenate_nerd_inputs,
     fit_nerd,
     load_example_scene,
 )
@@ -49,10 +53,13 @@ from physicsnemo.experimental.integrations.newton.nerd import (
     _base_frame_transform,
     _body_state_to_delta,
     _body_state_tokens,
+    _codec_descriptor,
+    _codec_from_descriptor,
     _delta_to_body_state,
     _delta_to_next_state,
     _model_from_descriptor,
     _next_state_to_delta,
+    _quat_mul,
     _resolve_nerd_model,
     _world_frame_transform,
     _wrap_to_pi,
@@ -116,8 +123,10 @@ def test_codec_package_exports_only_public_api() -> None:
     assert all(not name.startswith("_") for name in nerd_codecs.__all__)
     assert set(nerd_codecs.__all__) == {
         "JointLayout",
+        "NeRDBodyHeadingFrame",
         "NeRDBodyStateCodec",
         "NeRDCompositeStateCodec",
+        "NeRDFixedFrame",
         "NeRDJointStateCodec",
         "NeRDParticleStateCodec",
         "NeRDStateCodec",
@@ -152,6 +161,90 @@ def test_control_input_validates_field_and_world_shape() -> None:
         adapter.read(SimpleNamespace(joint_f=torch.zeros(6)))
     with pytest.raises(AttributeError, match="no field"):
         adapter.read(SimpleNamespace())
+
+
+def test_concatenate_nerd_inputs_broadcasts_global_features() -> None:
+    commands = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    contacts = torch.arange(12.0).reshape(2, 2, 3)
+    result = concatenate_nerd_inputs(
+        commands,
+        contacts,
+        entity_shape=(2,),
+    )
+    assert result.shape == (2, 2, 5)
+    assert torch.equal(result[:, 0, :2], commands)
+    assert torch.equal(result[..., 2:], contacts)
+
+    with pytest.raises(ValueError, match="entity-aligned"):
+        concatenate_nerd_inputs(
+            commands,
+            torch.zeros(2, 3, 1),
+            entity_shape=(2,),
+        )
+
+
+def test_rigid_contact_input_aggregates_contacts_by_body_and_world() -> None:
+    model = _model()
+    model.shape_body = torch.tensor([0, 1, 2, 3, -1])
+    codec = NeRDBodyStateCodec(model)
+    adapter = NeRDRigidContactInput(model, codec)
+    contacts = SimpleNamespace(
+        rigid_contact_count=torch.tensor([3]),
+        rigid_contact_shape0=torch.tensor([1, 3, 4, -1]),
+        rigid_contact_shape1=torch.tensor([4, 4, 0, -1]),
+        rigid_contact_normal=torch.tensor(
+            [
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ]
+        ),
+        rigid_contact_point0=torch.tensor(
+            [
+                [0.1, 0.2, 0.3],
+                [0.4, 0.5, 0.6],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ]
+        ),
+        rigid_contact_point1=torch.tensor(
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.7, 0.8, 0.9],
+                [0.0, 0.0, 0.0],
+            ]
+        ),
+    )
+    features = adapter.read(_State(), contacts)
+    assert features.shape == (2, 2, 7)
+    assert torch.allclose(
+        features[0, 0],
+        torch.tensor([torch.log(torch.tensor(2.0)), -1.0, 0.0, 0.0, 0.7, 0.8, 0.9]),
+    )
+    assert torch.equal(features[1, 0], torch.zeros(7))
+    assert torch.allclose(
+        features[0, 1],
+        torch.tensor([torch.log(torch.tensor(2.0)), 0.0, 0.0, 1.0, 0.1, 0.2, 0.3]),
+    )
+    assert torch.allclose(
+        features[1, 1],
+        torch.tensor([torch.log(torch.tensor(2.0)), 0.0, 1.0, 0.0, 0.4, 0.5, 0.6]),
+    )
+
+    class ContactEnv:
+        def __init__(self) -> None:
+            self.state = _State()
+            self.contacts = contacts
+            self.collide_count = 0
+
+        def collide(self) -> None:
+            self.collide_count += 1
+
+    env = ContactEnv()
+    assert torch.equal(adapter.read_env(env), features)
+    assert env.collide_count == 1
 
 
 def test_joint_codec_wraps_angles_and_anchors_the_base() -> None:
@@ -354,6 +447,183 @@ def test_body_codec_uses_rotation_vector_delta_and_writes_selected_entities() ->
     assert torch.allclose(state.body_q[:, 0], torch.full((4,), 0.25))
 
 
+def test_body_heading_frame_is_invariant_and_invertible() -> None:
+    codec = NeRDBodyStateCodec(
+        _model(),
+        reference_frame=NeRDBodyHeadingFrame(body="base", up_axis=2),
+    )
+    current = torch.zeros(2, 2, 13)
+    current[0, 0, :3] = torch.tensor([1.0, 2.0, 0.5])
+    current[0, 1, :3] = torch.tensor([2.0, 2.0, 0.5])
+    tilt = torch.tensor([np.sin(0.2), 0.0, 0.0, np.cos(0.2)])
+    child_relative = torch.tensor([0.0, np.sin(0.15), 0.0, np.cos(0.15)])
+    current[0, 0, 3:7] = tilt
+    current[0, 1, 3:7] = _quat_mul(tilt, child_relative)
+    current[0, :, 7:10] = torch.tensor([1.0, 0.2, 0.1])
+    current[0, :, 10:13] = torch.tensor([0.3, -0.1, 0.2])
+
+    half = 2.0**-0.5
+    yaw = torch.tensor([0.0, 0.0, half, half])
+    current[1, :, 3:7] = _quat_mul(yaw, current[0, :, 3:7])
+    current[1, 0, :3] = torch.tensor([-3.0, 4.0, 0.5])
+    current[1, 1, :3] = torch.tensor([-3.0, 5.0, 0.5])
+    current[1, :, 7:10] = torch.tensor([-0.2, 1.0, 0.1])
+    current[1, :, 10:13] = torch.tensor([0.1, 0.3, 0.2])
+
+    encoded = codec.encode_state(current)
+    assert torch.allclose(encoded[0], encoded[1], atol=1.0e-6)
+    world_commands = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    local_commands = codec.world_vectors_to_model_frame(current, world_commands)
+    assert torch.allclose(local_commands[0], local_commands[1], atol=1.0e-6)
+
+    next_state = current.clone()
+    next_state[0, :, :3] += torch.tensor([0.02, -0.01, 0.03])
+    next_state[0, :, 7:10] += torch.tensor([0.05, -0.02, 0.01])
+    next_state[0, :, 10:13] += torch.tensor([0.01, 0.03, -0.02])
+    rotation_delta = torch.tensor([0.0, 0.0, np.sin(0.05), np.cos(0.05)])
+    next_state[0, :, 3:7] = _quat_mul(
+        rotation_delta.expand(2, 4), next_state[0, :, 3:7]
+    )
+
+    def rotate_yaw(vector: torch.Tensor) -> torch.Tensor:
+        return torch.stack((-vector[..., 1], vector[..., 0], vector[..., 2]), dim=-1)
+
+    next_state[1, :, :3] = (
+        rotate_yaw(next_state[0, :, :3] - current[0, 0, :3]) + current[1, 0, :3]
+    )
+    next_state[1, :, 3:7] = _quat_mul(yaw.expand(2, 4), next_state[0, :, 3:7])
+    next_state[1, :, 7:10] = rotate_yaw(next_state[0, :, 7:10])
+    next_state[1, :, 10:13] = rotate_yaw(next_state[0, :, 10:13])
+    delta = codec.state_to_delta(current, next_state)
+    assert torch.allclose(delta[0], delta[1], atol=1.0e-6)
+    recovered = codec.delta_to_state(current, delta)
+    assert torch.allclose(recovered[..., :3], next_state[..., :3], atol=1.0e-6)
+    assert torch.allclose(recovered[..., 7:], next_state[..., 7:], atol=1.0e-6)
+    assert torch.allclose(
+        (recovered[..., 3:7] * next_state[..., 3:7]).sum(-1).abs(),
+        torch.ones(2, 2),
+        atol=1.0e-6,
+    )
+
+
+def test_contact_normals_use_the_body_heading_frame() -> None:
+    model = _model()
+    model.shape_body = torch.tensor([0, 1, 2, 3])
+    codec = NeRDBodyStateCodec(
+        model,
+        reference_frame=NeRDBodyHeadingFrame(body="base", up_axis=2),
+    )
+    state = _State()
+    half = 2.0**-0.5
+    state.body_q[2:, 3:7] = torch.tensor([0.0, 0.0, half, half])
+    contacts = SimpleNamespace(
+        rigid_contact_count=torch.tensor([1]),
+        rigid_contact_shape0=torch.tensor([3]),
+        rigid_contact_shape1=torch.tensor([0]),
+        rigid_contact_normal=torch.tensor([[0.0, 1.0, 0.0]]),
+        rigid_contact_point0=torch.zeros(1, 3),
+        rigid_contact_point1=torch.zeros(1, 3),
+    )
+    features = NeRDRigidContactInput(model, codec).read(state, contacts)
+    assert torch.allclose(
+        features[1, 1, 1:4], torch.tensor([1.0, 0.0, 0.0]), atol=1.0e-6
+    )
+
+
+def test_body_heading_frame_checkpoint_descriptor_round_trip() -> None:
+    codec = NeRDBodyStateCodec(
+        _model(),
+        reference_frame=NeRDBodyHeadingFrame(body="tool", up_axis=1),
+    )
+    restored = _codec_from_descriptor(_codec_descriptor(codec))
+    assert isinstance(restored, NeRDBodyStateCodec)
+    assert restored.reference_frame == NeRDBodyHeadingFrame(body=1, up_axis=1)
+    assert restored.compatibility_signature() == codec.compatibility_signature()
+
+
+def test_implicit_body_frame_checkpoint_descriptor_is_rejected() -> None:
+    codec = NeRDBodyStateCodec(_model())
+    with pytest.raises(ValueError, match="obsolete implicit body-frame schema"):
+        _codec_from_descriptor(
+            {
+                "type": "body",
+                "indices": codec.indices,
+                "semantic_ids": codec.semantic_ids,
+                "robot_centric": True,
+                "root_body": 1,
+                "up_axis": 2,
+            }
+        )
+
+
+@pytest.mark.parametrize("body", [True, 0.5, "", None])
+def test_body_heading_frame_rejects_invalid_body_reference(body: object) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        NeRDBodyHeadingFrame(body=body)  # type: ignore[arg-type]
+
+
+def test_body_codec_factory_accepts_an_explicit_heading_frame() -> None:
+    codec = nerd_state_codec(
+        _model(),
+        "body",
+        body_reference_frame=NeRDBodyHeadingFrame(body="tool", up_axis=1),
+    )
+    assert isinstance(codec, NeRDBodyStateCodec)
+    assert codec.reference_frame == NeRDBodyHeadingFrame(body=1, up_axis=1)
+
+
+def test_fixed_body_frame_preserves_position_relative_to_environment() -> None:
+    half = 2.0**-0.5
+    frame = NeRDFixedFrame(
+        position=(10.0, -2.0, 0.5),
+        quaternion=(0.0, 0.0, half, half),
+    )
+    codec = NeRDBodyStateCodec(_model(), reference_frame=frame)
+    current = torch.zeros(2, 2, 13)
+    current[..., 6] = 1.0
+    current[0, 0, :3] = torch.tensor([10.0, -1.0, 0.5])
+    current[0, 1, :3] = torch.tensor([9.0, -2.0, 0.5])
+    current[1] = current[0]
+    current[1, :, 0] += 1.0
+
+    encoded = codec.encode_state(current)
+    assert torch.allclose(encoded[0, 0, :3], torch.tensor([1.0, 0.0, 0.0]), atol=1.0e-6)
+    assert not torch.allclose(encoded[0], encoded[1])
+
+    next_state = current.clone()
+    next_state[..., :3] += torch.tensor([0.02, -0.01, 0.03])
+    delta = codec.state_to_delta(current, next_state)
+    recovered = codec.delta_to_state(current, delta)
+    assert torch.allclose(recovered, next_state, atol=1.0e-6)
+
+    world_vector = torch.tensor([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]])
+    local_vector = codec.world_vectors_to_model_frame(current, world_vector)
+    assert torch.allclose(
+        local_vector,
+        torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        atol=1.0e-6,
+    )
+    world_point = torch.tensor([[10.0, -1.0, 0.5], [10.0, -1.0, 0.5]])
+    local_point = codec.world_points_to_model_frame(current, world_point)
+    assert torch.allclose(
+        local_point,
+        torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        atol=1.0e-6,
+    )
+
+
+def test_fixed_body_frame_checkpoint_descriptor_round_trip() -> None:
+    frame = NeRDFixedFrame(
+        position=(1.0, 2.0, 3.0),
+        quaternion=(0.0, 0.0, 0.0, 2.0),
+    )
+    codec = NeRDBodyStateCodec(_model(), reference_frame=frame)
+    restored = _codec_from_descriptor(_codec_descriptor(codec))
+    assert isinstance(restored, NeRDBodyStateCodec)
+    assert restored.reference_frame == NeRDFixedFrame(position=(1.0, 2.0, 3.0))
+    assert restored.compatibility_signature() == codec.compatibility_signature()
+
+
 def test_body_codec_accepts_unreplicated_newton_scene_world_ids() -> None:
     model = SimpleNamespace(
         world_count=1,
@@ -436,6 +706,58 @@ def test_problem_runner_preserves_entity_aligned_inputs() -> None:
     )
     assert trajectories.inputs.shape == (2, 3, 2, 3)
     assert trajectories.external_input_shape == (2, 3)
+
+
+def test_problem_runner_separates_teacher_controls_from_model_observations() -> None:
+    model = _model()
+    state = _State()
+    codec = NeRDParticleStateCodec(model)
+    controls_seen: list[torch.Tensor] = []
+
+    def reset(rng: np.random.Generator) -> None:
+        del rng
+        state.particle_q.zero_()
+        state.particle_qd.zero_()
+
+    def advance(controls: torch.Tensor, frame: int) -> None:
+        del frame
+        controls_seen.append(controls.clone())
+        per_particle = controls.repeat_interleave(2, dim=0)
+        state.particle_qd[:, :1] += per_particle
+        state.particle_q += state.particle_qd
+
+    def observe(controls: torch.Tensor, frame: int) -> torch.Tensor:
+        del frame
+        positions = codec.read(state)[..., :1]
+        return concatenate_nerd_inputs(
+            controls,
+            positions,
+            entity_shape=codec.state_shape[:-1],
+        )
+
+    problem = NeRDProblem(
+        codec=codec,
+        get_state=lambda: state,
+        reset=reset,
+        advance=advance,
+        sample_inputs=lambda rng, batch, frame: np.full(
+            (batch, 1), 0.1 * (frame + 1), np.float32
+        ),
+        observe_inputs=observe,
+    )
+    trajectories = collect_nerd_trajectories(
+        problem,
+        num_trajectories=2,
+        steps=2,
+        device="cpu",
+        log=lambda _message: None,
+    )
+
+    assert trajectories.inputs.shape == (2, 2, 2, 2)
+    assert torch.allclose(trajectories.inputs[:, 0, :, 0], torch.full((2, 2), 0.1))
+    assert torch.equal(trajectories.inputs[:, 0, :, 1], torch.zeros(2, 2))
+    assert torch.allclose(trajectories.inputs[:, 1, :, 1], torch.full((2, 2), 0.1))
+    assert [tuple(value.shape) for value in controls_seen] == [(2, 1), (2, 1)]
 
 
 def _free_particle_nerd_problem(state: _State) -> NeRDProblem:

@@ -60,12 +60,20 @@ def resolve_device(device: str | torch.device | None = None) -> torch.device:
     the returned device to both Newton and the learned model.
     """
     if DistributedManager.is_initialized() and DistributedManager().distributed:
-        return DistributedManager().device
-    if device is not None:
-        return torch.device(device)
-    if DistributedManager.is_initialized():
-        return DistributedManager().device
-    return torch.get_default_device()
+        resolved = DistributedManager().device
+    elif device is not None:
+        resolved = torch.device(device)
+    elif DistributedManager.is_initialized():
+        resolved = DistributedManager().device
+    else:
+        resolved = torch.get_default_device()
+
+    # PyTorch accepts the shorthand ``cuda`` but tensors allocated there report
+    # the concrete device ``cuda:<current>``. Canonicalize it once so Newton and
+    # learned-step device validation cannot reject two equivalent devices.
+    if resolved.type == "cuda" and resolved.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return resolved
 
 
 def is_main_process() -> bool:

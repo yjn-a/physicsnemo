@@ -407,19 +407,44 @@ inputs:
     )
 
 Inputs are deliberately application-defined. They may be torques, target poses,
-material properties, commands, per-body forces, per-particle features, contact
-flags, or any other tensor. A state-feedback policy may be captured by the
-callback. :class:`NeRDControlInput` provides matched collection and deployment
-callbacks for the common case of a named Newton control field. A custom
-``input_from_step`` callback must return the same per-world or entity-aligned
-tensor shape used during training; returning the Newton ``Control`` object is
-not valid. Passing no sampler trains autonomous dynamics.
+material properties, commands, per-body forces, per-particle features, or any
+other tensor. A state-feedback policy may be captured by the callback.
+:class:`NeRDControlInput` provides matched collection and deployment callbacks
+for a named Newton control field. :class:`NeRDRigidContactInput` converts
+variable-length rigid contacts to fixed per-body contact counts, mean normals,
+and mean body-frame contact points. :func:`concatenate_nerd_inputs` broadcasts
+global features and combines them with entity-aligned features.
+``NeRDProblem.observe_inputs`` separates sampled controls that advance the
+teacher from state-derived features stored for training, and
+``NeRDRigidContactInput.read_env`` refreshes live contacts before encoding them.
+A custom ``input_from_step`` callback must return the same tensor shape used
+during training; returning the Newton ``Control`` object is not valid.
+Contact-conditioned deployment must keep collision detection enabled and
+recompute contacts from the current predicted state. Because training contacts
+are usually observed from teacher states, contact-conditioned autoregressive
+deployment may also require rollout or on-policy data to avoid closed-loop
+distribution shift. Passing no sampler trains autonomous dynamics.
 
 The advanced :func:`~physicsnemo.experimental.integrations.newton.nerd.nerd_state_codec`
 factory supports joint, body, particle, and coupled particle/body state. A
 custom :class:`~physicsnemo.experimental.integrations.newton.nerd.NeRDStateCodec`
 can expose any fixed-topology Newton state and define its physically correct
 relative update.
+
+For maximal-coordinate floating systems,
+:class:`~physicsnemo.experimental.integrations.newton.nerd.NeRDBodyStateCodec`
+makes its frame explicit. World coordinates are the default.
+:class:`~physicsnemo.experimental.integrations.newton.nerd.NeRDFixedFrame`
+preserves body position relative to static fixtures, terrain, or collision
+geometry. :class:`~physicsnemo.experimental.integrations.newton.nerd.NeRDBodyHeadingFrame`
+removes translation and heading only when moving the body and complete
+environment together leaves the dynamics unchanged. A moving frame must not
+erase position relative to unrepresented fixed geometry; contacts cannot recover
+that information before contact begins. Application-defined inputs are not
+transformed automatically. Use ``world_vectors_to_model_frame`` for vectors and
+``world_points_to_model_frame`` for points that must share the state frame.
+Particle components of a composite codec remain world-frame unless an
+application supplies a custom coupled codec.
 
 Runs with custom controllers, multiple solvers, or unusual frame logic can
 construct ``NeRDProblem(codec, get_state, reset, advance, sample_inputs)``
@@ -667,6 +692,11 @@ Learned Newton steps
 .. autoclass:: NeRDControlInput
     :members:
 
+.. autoclass:: NeRDRigidContactInput
+    :members:
+
+.. autofunction:: concatenate_nerd_inputs
+
 .. autoclass:: NeRDStepModel
     :members:
 
@@ -703,6 +733,12 @@ flat per-entity arrays into per-world reductions.
     :members:
 
 .. autoclass:: NeRDJointStateCodec
+    :members:
+
+.. autoclass:: NeRDFixedFrame
+    :members:
+
+.. autoclass:: NeRDBodyHeadingFrame
     :members:
 
 .. autoclass:: NeRDBodyStateCodec

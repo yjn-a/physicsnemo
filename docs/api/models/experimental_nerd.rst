@@ -9,7 +9,7 @@ history window of per-step input tokens (a robot state embedding concatenated
 with its actuation and any conditioning) and emits a per-token prediction.
 ``forward`` returns all tokens for teacher-forced training; autoregressive
 deployment uses the final token. The model is application neutral; the
-delta-to-next-state conversion, robot-centric framing, and normalization live
+delta-to-next-state conversion, explicit reference framing, and normalization live
 in the caller, such as the Newton NeRD integration.
 
 The transformer reuses ``physicsnemo.nn.TimmSelfAttention``'s native causal

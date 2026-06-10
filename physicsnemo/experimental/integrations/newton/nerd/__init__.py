@@ -55,8 +55,10 @@ from physicsnemo.experimental.integrations.newton.nerd.checkpoint import (
 )
 from physicsnemo.experimental.integrations.newton.nerd.codecs import (
     JointLayout,
+    NeRDBodyHeadingFrame,
     NeRDBodyStateCodec,
     NeRDCompositeStateCodec,
+    NeRDFixedFrame,
     NeRDJointStateCodec,
     NeRDParticleStateCodec,
     NeRDStateCodec,
@@ -96,7 +98,11 @@ from physicsnemo.experimental.integrations.newton.nerd.deploy import (
     _NeRDStepModel,
     evaluate_nerd,
 )
-from physicsnemo.experimental.integrations.newton.nerd.inputs import NeRDControlInput
+from physicsnemo.experimental.integrations.newton.nerd.inputs import (
+    NeRDControlInput,
+    NeRDRigidContactInput,
+    concatenate_nerd_inputs,
+)
 from physicsnemo.experimental.integrations.newton.nerd.model_builders import (
     _checkpoint_model,
     _checkpoint_model_name,
@@ -149,6 +155,7 @@ from physicsnemo.experimental.integrations.newton.nerd.training import (
 
 __all__ = [
     "JointLayout",
+    "NeRDBodyHeadingFrame",
     "NeRDBodyStateCodec",
     "NeRDCompositeStateCodec",
     "NeRDControlInput",
@@ -157,13 +164,16 @@ __all__ = [
     "NeRDModelSpec",
     "NeRDNormalizers",
     "NeRDParticleStateCodec",
+    "NeRDFixedFrame",
     "NeRDProblem",
+    "NeRDRigidContactInput",
     "NeRDRolloutEvaluation",
     "NeRDStateCodec",
     "NeRDStepModel",
     "NeRDTrainingConfig",
     "TrainedNeRDModel",
     "collect_nerd_trajectories",
+    "concatenate_nerd_inputs",
     "evaluate_nerd",
     "fit_nerd",
     "nerd_state_codec",

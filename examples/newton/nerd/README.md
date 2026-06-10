@@ -146,6 +146,14 @@ flags, commands, or a zero-width tensor for fully autonomous dynamics:
 - `NeRDControlInput` provides matched collection/deployment callbacks for a
   named Newton control field, including namespaced fields such as
   `mujoco.ctrl`.
+- `NeRDRigidContactInput` converts Newton's variable-length rigid-contact
+  buffers into fixed per-body contact counts, mean normals, and mean body-frame
+  contact points. Use `concatenate_nerd_inputs` to combine those entity features
+  with global commands.
+- `NeRDProblem.observe_inputs` separates controls that advance the teacher from
+  state-derived features stored for the model. During collection,
+  `NeRDRigidContactInput.read_env` refreshes and reads contacts from the current
+  Newton state.
 - Other `input_from_step` callbacks must extract and return the exact tensor
   shape used for training; the Newton `Control` object is not itself a model
   input.
@@ -164,6 +172,53 @@ particle/body state. The built-in codecs assume fixed topology, stable entity
 ordering and labels, fixed state/input tensor shapes, and a consistent frame
 duration between training and deployment. If your application has variable
 topology, define a padded/masked representation in your example or custom codec.
+
+Body frames must preserve the information that determines the next state.
+`NeRDBodyStateCodec` therefore uses world coordinates by default and accepts an
+explicit reference frame:
+
+- `NeRDFixedFrame` expresses state relative to static environment geometry such
+  as a fixture, terrain patch, or socket.
+- `NeRDBodyHeadingFrame` removes global translation and yaw only when moving the
+  body and the complete environment together leaves the dynamics unchanged.
+
+A moving body frame is invalid in the presence of unrepresented fixed geometry:
+bodies at different distances from an obstacle would become indistinguishable.
+Contact features cannot restore that lost position before contact begins.
+Stored trajectories and live Newton state always remain in world coordinates.
+Application inputs are not transformed automatically; use
+`world_vectors_to_model_frame` for vectors and `world_points_to_model_frame` for
+points. Scalars and body-local features need no conversion. Particle components
+of a composite codec remain in world coordinates unless the application
+provides a custom coupled codec.
+
+```python
+from physicsnemo.experimental.integrations.newton.nerd import (
+    NeRDBodyStateCodec,
+    NeRDFixedFrame,
+    NeRDRigidContactInput,
+    concatenate_nerd_inputs,
+)
+
+codec = NeRDBodyStateCodec(
+    env.model,
+    reference_frame=NeRDFixedFrame(
+        position=fixture_position,
+        quaternion=fixture_orientation,
+    ),
+)
+contact_input = NeRDRigidContactInput(env.model, codec)
+state = codec.read(env.state)
+features = concatenate_nerd_inputs(
+    codec.world_vectors_to_model_frame(state, command),
+    contact_input.read_env(env),
+    entity_shape=codec.state_shape[:-1],
+)
+```
+
+For the standard collection workflow, return those features from
+`NeRDProblem.from_env(..., observe_inputs=...)`; `apply_inputs` still receives
+the original sampled command used to advance the teacher.
 
 Checkpoint compatibility includes normalized entity and joint labels, relative
 index order, topology, and field widths. A checkpoint therefore fails clearly
@@ -302,9 +357,38 @@ uv run python \
 The RJ45 example learns maximal-coordinate motion for the cable links, plug, and
 latch. `NeRDEntityTransformer` keeps one token per rigid body, exchanges
 information among bodies within a frame, and then applies causal attention
-through time. The example supplies its own insertion command and emphasizes the
-task-critical connector bodies in the loss, while the generic NeRD trainer stays
-scene-independent.
+through time. The state remains in world coordinates, and the model input is the
+six-value insertion command: target displacement and its frame-to-frame change.
+The reusable integration API supports contact-conditioned inputs, but this
+example intentionally keeps the original command-only formulation. Feeding
+contacts observed from teacher states during training and contacts observed from
+predicted states during deployment introduces a separate closed-loop
+distribution-shift problem that this benchmark does not attempt to solve.
+
+### Many-world batching
+
+Here, a Newton *world* is one independent copy of the complete RJ45 scene:
+socket, plug, latch, cable, controls, body state, contacts, and solver state.
+The copies share the same scene topology and execute together on one device, but
+they cannot collide or otherwise interact with one another. Replication is
+therefore a simulation batch, not one larger physical scene.
+
+`--world-batch-size N` asks each distributed rank to advance up to `N` Newton
+worlds in each VBD solver call. It does not request `N` GPUs. The distributed
+world size instead refers to the number of training processes, normally one per
+GPU. For example, the full command below uses two ranks with eight Newton worlds
+per rank, so as many as 16 independent RJ45 scenes advance concurrently. The 64
+trajectories are split evenly between the ranks and collected in eight-world
+batches.
+
+Each collection batch starts with fresh body and VBD solver state. Solver history
+persists only across timesteps within the same trajectory. Held-out learned
+evaluation uses the same many-world layout and the same six-value command
+sequence as training. Trajectory parameters are sampled in serial order before
+the worlds are advanced together, so batching does not change the seeded dataset
+definition. Increasing `--world-batch-size` can improve collection and
+evaluation throughput at the cost of additional GPU memory; it does not change
+the learned scene or model architecture.
 
 ```bash
 # Tiny end-to-end smoke check (verifies the pipeline runs on a CUDA GPU)
@@ -312,8 +396,9 @@ uv run python \
   examples/newton/nerd/example_rj45_nerd.py --smoke --device cuda
 
 # Full training and held-out evaluation (the contact scene requires a CUDA GPU)
-uv run python \
-  examples/newton/nerd/example_rj45_nerd.py --full --save-checkpoint --device cuda
+uv run torchrun --standalone --nproc_per_node=2 \
+  examples/newton/nerd/example_rj45_nerd.py --full --world-batch-size 8 \
+  --save-checkpoint
 
 # Side-by-side Newton VBD and learned rollout
 uv run python \
@@ -335,17 +420,26 @@ The scorecard separates model quality from inference performance:
 | Result | Checkpoint | Evaluation | Value |
 | --- | --- | --- | ---: |
 | Autoregressive accuracy | Trained, 200 epochs / 200K updates | 16 held-out trajectories, 319 predicted frames | 0.59 mm body-position RMSE |
-| Newton VBD runtime | Newton VBD | Synchronized simulation step | 7.90 ms |
-| NeRD compiled runtime | NeRD with `torch.compile` | Synchronized live deployment step | 0.97 ms |
+| Newton VBD runtime | Newton VBD | Synchronized eight-world frame | 9.25 ms |
+| NeRD compiled runtime | NeRD with `torch.compile` | Synchronized live eight-world frame | 2.08 ms |
 
 The left and center panels use the fully trained checkpoint and show its 319-step
 free-running accuracy and complete 200-epoch loss curve. The right panel compares
 Newton VBD with the compiled NeRD live deployment adapter, synchronizing after
-every step for both paths. On the benchmark NVIDIA RTX PRO 6000 Blackwell
-Server Edition, the compiled deployment runs 8.2x faster. The video times the
-same synchronized operations but reports a rolling median from one deterministic
-rollout, so its displayed ratio is a separate single-rollout measurement rather
-than the scorecard benchmark.
+every frame for both paths. On two NVIDIA RTX PRO 6000 Blackwell Server Edition
+GPUs, the compiled deployment runs 4.4x faster for each eight-world batched
+frame.
+
+The 9.25 ms and 2.08 ms values are wall-clock latencies for advancing one
+60 Hz frame of an eight-world batch on one rank, averaged across both ranks.
+They are neither single-world timings nor the sum of eight separate runs. The
+4.4x comparison is like-for-like: both paths advance the same eight worlds.
+
+At batch size 1, the separate deterministic video shows a 5.5x performance
+boost: its final rolling medians are 7.62 ms for VBD and 1.37 ms for live NeRD.
+Its final plug seat errors are 0.18 mm and 0.20 mm respectively. These
+single-world values should not be substituted for the aggregate eight-world
+scorecard above.
 
 ![Newton VBD and NeRD RJ45 rollouts](../../../docs/img/newton/rj45_vbd_vs_nerd.gif)
 

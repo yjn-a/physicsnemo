@@ -38,7 +38,9 @@ from physicsnemo.experimental.integrations.newton.nerd.codecs.composite import (
     NeRDCompositeStateCodec,
 )
 from physicsnemo.experimental.integrations.newton.nerd.codecs.entity import (
+    NeRDBodyHeadingFrame,
     NeRDBodyStateCodec,
+    NeRDFixedFrame,
     NeRDParticleStateCodec,
 )
 from physicsnemo.experimental.integrations.newton.nerd.codecs.factory import (
@@ -51,9 +53,11 @@ from physicsnemo.experimental.integrations.newton.nerd.codecs.joint import (
 
 __all__ = [
     "JointLayout",
+    "NeRDBodyHeadingFrame",
     "NeRDStateCodec",
     "NeRDJointStateCodec",
     "NeRDBodyStateCodec",
+    "NeRDFixedFrame",
     "NeRDParticleStateCodec",
     "NeRDCompositeStateCodec",
     "nerd_state_codec",

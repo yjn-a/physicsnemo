@@ -57,6 +57,13 @@ def _quat_rotate_inverse(quat: torch.Tensor, vector: torch.Tensor) -> torch.Tens
     return vector - q_scalar * cross + torch.linalg.cross(q_vector, cross, dim=-1)
 
 
+def _quat_rotate(quat: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
+    q_vector = quat[..., :3]
+    q_scalar = quat[..., 3:4]
+    cross = 2.0 * torch.linalg.cross(q_vector, vector, dim=-1)
+    return vector + q_scalar * cross + torch.linalg.cross(q_vector, cross, dim=-1)
+
+
 def _normalize_quat(quat: torch.Tensor) -> torch.Tensor:
     return quat / torch.linalg.vector_norm(quat, dim=-1, keepdim=True).clamp_min(1.0e-8)
 
@@ -90,6 +97,29 @@ def _rotvec_to_quat(rotvec: torch.Tensor) -> torch.Tensor:
     return _normalize_quat(torch.cat((rotvec * scale, torch.cos(half)), dim=-1))
 
 
+def _heading_quat(quat: torch.Tensor, up_axis: int) -> torch.Tensor:
+    """Return the rotation about ``up_axis`` encoded by ``quat``.
+
+    The heading frame removes global translation and yaw while preserving body
+    tilt relative to gravity. This is the spatial invariance used by an explicit
+    body-heading reference frame.
+    """
+    if up_axis not in (0, 1, 2):
+        raise ValueError("up_axis must be 0, 1, or 2")
+    quat = _canonicalize_quat(quat)
+    # Swing-twist decomposition: projecting the quaternion vector part onto
+    # gravity isolates the twist around the up axis without an Euler-angle
+    # singularity when the body's forward direction approaches vertical.
+    result = torch.zeros((*quat.shape[:-1], 4), dtype=quat.dtype, device=quat.device)
+    result[..., up_axis] = quat[..., up_axis]
+    result[..., 3] = quat[..., 3]
+    degenerate = torch.linalg.vector_norm(result, dim=-1, keepdim=True) < 1.0e-8
+    identity = torch.zeros_like(result)
+    identity[..., 3] = 1.0
+    result = torch.where(degenerate, identity, result)
+    return _canonicalize_quat(result)
+
+
 def _base_frame_transform(
     position: torch.Tensor,
     quaternion: torch.Tensor,
@@ -100,10 +130,9 @@ def _base_frame_transform(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Express a free-body pose and velocity in an anchor frame.
 
-    Inverse of :func:`_world_frame_transform`. Retained for free-root
-    robot-centric framing, which the joint-space :func:`_anchor_base` path does
-    not yet support (it raises ``NotImplementedError`` for free roots); covered
-    by a round-trip test against the world transform.
+    Inverse of :func:`_world_frame_transform`. Used by maximal-coordinate
+    reference-frame codecs and covered by a round-trip test against the world
+    transform.
     """
     position_local = _quat_rotate_inverse(frame_quaternion, position - frame_position)
     quaternion_local = _quat_mul(_quat_inverse(frame_quaternion), quaternion)
@@ -122,19 +151,12 @@ def _world_frame_transform(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Transform a free-body pose and velocity from an anchor frame to world.
 
-    Inverse of :func:`_base_frame_transform`. Retained for free-root
-    robot-centric framing, which the joint-space :func:`_anchor_base` path does
-    not yet support; covered by a round-trip test against the base transform.
+    Inverse of :func:`_base_frame_transform`; covered by a round-trip test
+    against the base transform.
     """
 
-    def rotate(quat: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
-        q_vector = quat[..., :3]
-        q_scalar = quat[..., 3:4]
-        cross = 2.0 * torch.linalg.cross(q_vector, vector, dim=-1)
-        return vector + q_scalar * cross + torch.linalg.cross(q_vector, cross, dim=-1)
-
-    position_world = rotate(frame_quaternion, position) + frame_position
+    position_world = _quat_rotate(frame_quaternion, position) + frame_position
     quaternion_world = _quat_mul(frame_quaternion, quaternion)
-    angular_world = rotate(frame_quaternion, angular_velocity)
-    linear_world = rotate(frame_quaternion, linear_velocity)
+    angular_world = _quat_rotate(frame_quaternion, angular_velocity)
+    linear_world = _quat_rotate(frame_quaternion, linear_velocity)
     return position_world, quaternion_world, linear_world, angular_world

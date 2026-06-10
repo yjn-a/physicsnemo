@@ -27,8 +27,10 @@ from typing import Any
 
 from physicsnemo.experimental.integrations.newton.nerd.codecs import (
     JointLayout,
+    NeRDBodyHeadingFrame,
     NeRDBodyStateCodec,
     NeRDCompositeStateCodec,
+    NeRDFixedFrame,
     NeRDJointStateCodec,
     NeRDParticleStateCodec,
     NeRDStateCodec,
@@ -41,7 +43,10 @@ def _deployment_codec(codec: NeRDStateCodec, model: Any) -> NeRDStateCodec:
     if type(codec) is NeRDJointStateCodec:
         return NeRDJointStateCodec(model, robot_centric=codec.robot_centric)
     if type(codec) is NeRDBodyStateCodec:
-        return NeRDBodyStateCodec(model)
+        return NeRDBodyStateCodec(
+            model,
+            reference_frame=codec.reference_frame,
+        )
     if type(codec) is NeRDParticleStateCodec:
         return NeRDParticleStateCodec(model)
     if type(codec) is NeRDCompositeStateCodec:
@@ -78,11 +83,24 @@ def _codec_descriptor(codec: NeRDStateCodec) -> dict[str, Any] | None:
             },
         }
     if type(codec) is NeRDBodyStateCodec:
-        return {
+        descriptor = {
             "type": "body",
             "indices": codec.indices.cpu(),
             "semantic_ids": codec.semantic_ids,
         }
+        if isinstance(codec.reference_frame, NeRDFixedFrame):
+            descriptor["reference_frame"] = {
+                "type": "fixed",
+                "position": codec.reference_frame.position,
+                "quaternion": codec.reference_frame.quaternion,
+            }
+        elif isinstance(codec.reference_frame, NeRDBodyHeadingFrame):
+            descriptor["reference_frame"] = {
+                "type": "body_heading",
+                "body": codec.reference_frame.body,
+                "up_axis": codec.reference_frame.up_axis,
+            }
+        return descriptor
     if type(codec) is NeRDParticleStateCodec:
         return {
             "type": "particle",
@@ -111,10 +129,37 @@ def _codec_from_descriptor(
             robot_centric=descriptor["robot_centric"],
         )
     if codec_type == "body":
+        if any(
+            key in descriptor for key in ("robot_centric", "root_body", "up_axis")
+        ):
+            raise ValueError(
+                "this checkpoint uses the obsolete implicit body-frame schema; "
+                "retrain it with an explicit NeRDFixedFrame, "
+                "NeRDBodyHeadingFrame, or world-frame body codec"
+            )
+        reference_descriptor = descriptor.get("reference_frame")
+        reference_frame = None
+        if reference_descriptor is not None:
+            reference_type = reference_descriptor["type"]
+            if reference_type == "fixed":
+                reference_frame = NeRDFixedFrame(
+                    position=reference_descriptor["position"],
+                    quaternion=reference_descriptor["quaternion"],
+                )
+            elif reference_type == "body_heading":
+                reference_frame = NeRDBodyHeadingFrame(
+                    body=reference_descriptor["body"],
+                    up_axis=reference_descriptor["up_axis"],
+                )
+            else:
+                raise ValueError(
+                    f"unknown saved NeRD body reference frame {reference_type!r}"
+                )
         return NeRDBodyStateCodec(
             None,
             indices=descriptor["indices"],
             semantic_ids=tuple(descriptor["semantic_ids"]),
+            reference_frame=reference_frame,
         )
     if codec_type == "particle":
         return NeRDParticleStateCodec(

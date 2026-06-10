@@ -24,6 +24,7 @@ rotation vector, and velocity), and the concrete :class:`NeRDBodyStateCodec` and
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -35,26 +36,106 @@ from physicsnemo.experimental.integrations.newton.data import (
 from physicsnemo.experimental.integrations.newton.nerd.codecs.base import (
     NeRDStateCodec,
     _entity_semantic_ids,
+    _model_labels,
+    _normalized_label,
     _uniform_world_indices,
     _validate_state_value,
 )
 from physicsnemo.experimental.integrations.newton.nerd.rotation import (
+    _base_frame_transform,
     _canonicalize_quat,
+    _heading_quat,
     _quat_inverse,
     _quat_mul,
+    _quat_rotate_inverse,
     _quat_to_rotvec,
     _rotvec_to_quat,
+    _world_frame_transform,
 )
 
 _BODY_STATE_DIM = 13
 _BODY_DELTA_DIM = 12
 # Raw Newton body field widths: body_q is [position(3), quaternion(4)] and
-# body_qd is [angular(3), linear(3)].
+# body_qd is [linear(3), angular(3)].
 _BODY_Q_DIM = 7
 _BODY_QD_DIM = 6
 # Particle state/delta widths: position(3) + velocity(3).
 _PARTICLE_STATE_DIM = 6
 _PARTICLE_DELTA_DIM = 6
+
+
+def _fixed_width_tuple(value: Any, width: int, name: str) -> tuple[float, ...]:
+    array = np.asarray(value, dtype=np.float64)
+    if array.shape != (width,) or not np.isfinite(array).all():
+        raise ValueError(f"{name} must contain {width} finite values")
+    return tuple(float(item) for item in array)
+
+
+@dataclass(frozen=True)
+class NeRDFixedFrame:
+    """A static environment frame used by a body-state codec.
+
+    The pose maps frame coordinates into Newton world coordinates. A fixed frame
+    is appropriate when dynamics depend on immovable geometry such as a socket,
+    fixture, terrain, or room: it removes arbitrary placement of the complete
+    environment without discarding body position relative to that geometry.
+
+    Args:
+        position: Frame origin in Newton world coordinates.
+        quaternion: Frame orientation in Newton ``(x, y, z, w)`` order.
+    """
+
+    position: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    quaternion: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+
+    def __post_init__(self) -> None:
+        position = _fixed_width_tuple(self.position, 3, "position")
+        quaternion = np.asarray(
+            _fixed_width_tuple(self.quaternion, 4, "quaternion"),
+            dtype=np.float64,
+        )
+        norm = float(np.linalg.norm(quaternion))
+        if norm < 1.0e-8:
+            raise ValueError("quaternion must have non-zero norm")
+        quaternion /= norm
+        if quaternion[3] < 0.0:
+            quaternion *= -1.0
+        object.__setattr__(self, "position", position)
+        object.__setattr__(
+            self,
+            "quaternion",
+            tuple(float(item) for item in quaternion),
+        )
+
+
+@dataclass(frozen=True)
+class NeRDBodyHeadingFrame:
+    """A moving heading frame attached to one body.
+
+    Use this only when translating the body and changing its heading together
+    with the complete environment leaves the dynamics unchanged. Fixed world
+    geometry breaks that symmetry and instead requires :class:`NeRDFixedFrame`
+    or the ordinary world frame.
+
+    Args:
+        body: Local body index or normalized Newton body label.
+        up_axis: Gravity-axis index. ``None`` uses ``model.up_axis``.
+    """
+
+    body: int | str = 0
+    up_axis: int | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.body, bool) or not isinstance(self.body, (int, str)):
+            raise TypeError("body must be an integer local index or string label")
+        if isinstance(self.body, str) and not self.body:
+            raise ValueError("body label must not be empty")
+        if self.up_axis is not None and (
+            isinstance(self.up_axis, bool)
+            or not isinstance(self.up_axis, int)
+            or self.up_axis not in (0, 1, 2)
+        ):
+            raise ValueError("up_axis must be 0, 1, 2, or None")
 
 
 def _canonicalize_body_state(state: torch.Tensor) -> torch.Tensor:
@@ -169,7 +250,19 @@ class NeRDBodyStateCodec(_NeRDEntityStateCodec):
 
     Body state is ``[position, quaternion, spatial velocity]`` with width 13.
     Relative orientation is represented by a three-component rotation vector,
-    so the prediction width is 12.
+    so the prediction width is 12. Model inputs and transition targets may be
+    expressed in an explicit fixed-environment or moving-body heading frame.
+    Raw dataset and Newton state remain in world coordinates, so rollouts and
+    live deployment preserve the ordinary codec contract.
+
+    Args:
+        model: Finalized Newton model used to infer per-world body indices.
+        indices: Optional explicit ``[worlds, bodies]`` body index table.
+        semantic_ids: Optional batch-independent body-order signature.
+        reference_frame: ``None`` for Newton world coordinates,
+            :class:`NeRDFixedFrame` for coordinates relative to static
+            environment geometry, or :class:`NeRDBodyHeadingFrame` when the
+            complete problem is translation- and heading-equivariant.
     """
 
     def __init__(
@@ -178,6 +271,7 @@ class NeRDBodyStateCodec(_NeRDEntityStateCodec):
         *,
         indices: torch.Tensor | np.ndarray | None = None,
         semantic_ids: tuple[Any, ...] | None = None,
+        reference_frame: NeRDFixedFrame | NeRDBodyHeadingFrame | None = None,
     ) -> None:
         super().__init__(
             model,
@@ -187,6 +281,23 @@ class NeRDBodyStateCodec(_NeRDEntityStateCodec):
             indices=indices,
             semantic_ids=semantic_ids,
         )
+        if reference_frame is not None and not isinstance(
+            reference_frame, (NeRDFixedFrame, NeRDBodyHeadingFrame)
+        ):
+            raise TypeError(
+                "reference_frame must be NeRDFixedFrame, NeRDBodyHeadingFrame, or None"
+            )
+        if isinstance(reference_frame, NeRDBodyHeadingFrame):
+            root_body_index = self._resolve_reference_body(model, reference_frame.body)
+            up_axis = reference_frame.up_axis
+            if up_axis is None:
+                model_up_axis = getattr(model, "up_axis", 2) if model is not None else 2
+                up_axis = int(model_up_axis)
+            reference_frame = NeRDBodyHeadingFrame(
+                body=root_body_index,
+                up_axis=int(up_axis),
+            )
+        self.reference_frame = reference_frame
 
     def read(self, state: Any) -> torch.Tensor:
         """Read canonical body poses and spatial velocities by world."""
@@ -211,20 +322,197 @@ class NeRDBodyStateCodec(_NeRDEntityStateCodec):
             qd.index_copy_(0, index, value[:, _BODY_Q_DIM:])
 
     def encode_state(self, state: torch.Tensor) -> torch.Tensor:
-        """Canonicalize quaternion signs for model input."""
-        return _canonicalize_body_state(state)
+        """Canonicalize state and express it in the configured reference frame."""
+        state = _canonicalize_body_state(state)
+        if self.reference_frame is None:
+            return state
+        frame_position, frame_quaternion = self._model_frame(state)
+        return self._to_frame(state, frame_position, frame_quaternion)
 
     def state_to_delta(
         self, current: torch.Tensor, next_state: torch.Tensor
     ) -> torch.Tensor:
         """Encode body translation, rotation-vector, and velocity deltas."""
+        if self.reference_frame is not None:
+            current = _canonicalize_body_state(current)
+            next_state = _canonicalize_body_state(next_state)
+            frame_position, frame_quaternion = self._model_frame(current)
+            current = self._to_frame(current, frame_position, frame_quaternion)
+            next_state = self._to_frame(next_state, frame_position, frame_quaternion)
         return _body_state_to_delta(current, next_state)
 
     def delta_to_state(
         self, current: torch.Tensor, delta: torch.Tensor
     ) -> torch.Tensor:
         """Integrate body deltas and normalize resulting orientations."""
+        if self.reference_frame is not None:
+            current = _canonicalize_body_state(current)
+            frame_position, frame_quaternion = self._model_frame(current)
+            local_current = self._to_frame(current, frame_position, frame_quaternion)
+            local_next = _delta_to_body_state(local_current, delta)
+            return self._from_frame(local_next, frame_position, frame_quaternion)
         return _delta_to_body_state(current, delta)
+
+    def world_vectors_to_model_frame(
+        self, state: torch.Tensor, vectors: torch.Tensor
+    ) -> torch.Tensor:
+        """Rotate world-frame vectors into the codec's model-input frame.
+
+        Args:
+            state: Raw body state shaped ``[..., bodies, 13]``.
+            vectors: World-frame vectors shaped either ``[..., 3]`` per world
+                or ``[..., bodies, 3]`` aligned with ``state``.
+
+        Returns:
+            Vectors in the configured model frame, or ``vectors`` unchanged
+            when world coordinates are used.
+        """
+        frame_quaternion, global_shape = self._vector_frame(state, vectors)
+        if self.reference_frame is None:
+            return vectors
+        if vectors.shape == global_shape:
+            frame_quaternion = frame_quaternion.squeeze(-2)
+        return _quat_rotate_inverse(frame_quaternion, vectors)
+
+    def world_points_to_model_frame(
+        self, state: torch.Tensor, points: torch.Tensor
+    ) -> torch.Tensor:
+        """Transform world-space points into the codec's model-input frame.
+
+        ``points`` may contain one point per world or one point per encoded body.
+        This is useful for geometry observations such as targets, landmarks, or
+        nearest-surface points that must use the same coordinates as body state.
+        """
+        _, global_shape = self._vector_frame(state, points)
+        if self.reference_frame is None:
+            return points
+        frame_position, frame_quaternion = self._model_frame(
+            _canonicalize_body_state(state)
+        )
+        if points.shape == global_shape:
+            frame_position = frame_position.squeeze(-2)
+            frame_quaternion = frame_quaternion.squeeze(-2)
+        return _quat_rotate_inverse(frame_quaternion, points - frame_position)
+
+    def compatibility_signature(self) -> tuple[Any, ...]:
+        signature = super().compatibility_signature()
+        if self.reference_frame is None:
+            return signature
+        if isinstance(self.reference_frame, NeRDFixedFrame):
+            return (
+                *signature,
+                (
+                    "fixed_frame",
+                    self.reference_frame.position,
+                    self.reference_frame.quaternion,
+                ),
+            )
+        return (
+            *signature,
+            (
+                "body_heading_frame",
+                int(self.reference_frame.body),
+                int(self.reference_frame.up_axis),
+            ),
+        )
+
+    def _resolve_reference_body(self, model: Any, body: int | str) -> int:
+        if isinstance(body, str):
+            if model is None:
+                raise ValueError(
+                    "a heading-frame body must be an integer when no Newton "
+                    "model is provided"
+                )
+            labels = _model_labels(model, "body")
+            row = self.indices[0].detach().cpu().tolist()
+            if not labels or any(index >= len(labels) for index in row):
+                raise ValueError(
+                    "heading-frame body labels require a Newton model with one "
+                    "label per body"
+                )
+            normalized = [_normalized_label(labels[index]) for index in row]
+            matches = [i for i, label in enumerate(normalized) if label == body]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"heading-frame body label {body!r} must identify exactly one "
+                    f"body per world; available labels are {normalized}"
+                )
+            return matches[0]
+        index = int(body)
+        if index < 0 or index >= self.state_shape[0]:
+            raise ValueError(
+                f"heading-frame body index must be in [0, {self.state_shape[0] - 1}]"
+            )
+        return index
+
+    def _model_frame(self, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        reference_frame = self.reference_frame
+        if isinstance(reference_frame, NeRDBodyHeadingFrame):
+            root = state[..., int(reference_frame.body), :]
+            position = root[..., :3].unsqueeze(-2)
+            heading = _heading_quat(
+                root[..., 3:7], int(reference_frame.up_axis)
+            ).unsqueeze(-2)
+            return position, heading
+        if isinstance(reference_frame, NeRDFixedFrame):
+            leading_dimensions = len(state.shape) - 2
+            prefix = (1,) * leading_dimensions
+            position = state.new_tensor(reference_frame.position).reshape(*prefix, 1, 3)
+            quaternion = state.new_tensor(reference_frame.quaternion).reshape(
+                *prefix, 1, 4
+            )
+            return position, quaternion
+        raise RuntimeError("world coordinates do not define a separate model frame")
+
+    def _vector_frame(
+        self, state: torch.Tensor, vectors: torch.Tensor
+    ) -> tuple[torch.Tensor | None, tuple[int, ...]]:
+        body_aligned_shape = (*state.shape[:-1], 3)
+        global_shape = (*state.shape[:-2], 3)
+        if vectors.shape not in (global_shape, body_aligned_shape):
+            raise ValueError(
+                "values must be global per-world or body-aligned with final width 3"
+            )
+        if self.reference_frame is None:
+            return None, global_shape
+        _, frame_quaternion = self._model_frame(_canonicalize_body_state(state))
+        return frame_quaternion, global_shape
+
+    @staticmethod
+    def _to_frame(
+        state: torch.Tensor,
+        frame_position: torch.Tensor,
+        frame_quaternion: torch.Tensor,
+    ) -> torch.Tensor:
+        position, quaternion, linear, angular = _base_frame_transform(
+            state[..., :3],
+            state[..., 3:7],
+            state[..., 7:10],
+            state[..., 10:13],
+            frame_position,
+            frame_quaternion,
+        )
+        return _canonicalize_body_state(
+            torch.cat((position, quaternion, linear, angular), dim=-1)
+        )
+
+    @staticmethod
+    def _from_frame(
+        state: torch.Tensor,
+        frame_position: torch.Tensor,
+        frame_quaternion: torch.Tensor,
+    ) -> torch.Tensor:
+        position, quaternion, linear, angular = _world_frame_transform(
+            state[..., :3],
+            state[..., 3:7],
+            state[..., 7:10],
+            state[..., 10:13],
+            frame_position,
+            frame_quaternion,
+        )
+        return _canonicalize_body_state(
+            torch.cat((position, quaternion, linear, angular), dim=-1)
+        )
 
 
 class NeRDParticleStateCodec(_NeRDEntityStateCodec):

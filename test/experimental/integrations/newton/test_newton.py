@@ -1048,6 +1048,10 @@ def test_import_does_not_require_newton_or_usd() -> None:
         "assert 'physicsnemo.datapipes' not in sys.modules\n"
         "assert pn.NewtonEnv.__name__ == 'NewtonEnv'\n"
         "assert pn.BPTTSurrogate.__name__ == 'BPTTSurrogate'\n"
+        "assert pn.NeRDFixedFrame.__name__ == 'NeRDFixedFrame'\n"
+        "assert pn.NeRDBodyHeadingFrame.__name__ == 'NeRDBodyHeadingFrame'\n"
+        "assert pn.NeRDRigidContactInput.__name__ == 'NeRDRigidContactInput'\n"
+        "assert pn.concatenate_nerd_inputs.__name__ == 'concatenate_nerd_inputs'\n"
         "assert 'NeRDDataset' not in pn.__all__\n"
         "assert 'WorldView' not in pn.__all__\n"
         "assert 'newton' not in sys.modules\n"
@@ -1381,6 +1385,10 @@ def test_distributed_helpers_default_to_single_process() -> None:
     assert is_main_process() is True  # no DistributedManager initialized
     assert resolve_device() == torch.get_default_device()
     assert resolve_device("cpu") == torch.device("cpu")
+    if torch.cuda.is_available():
+        assert resolve_device("cuda") == torch.device(
+            "cuda", torch.cuda.current_device()
+        )
 
 
 # --------------------------------------------------------------------------- #

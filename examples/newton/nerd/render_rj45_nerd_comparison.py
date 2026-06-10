@@ -150,10 +150,11 @@ def render_nerd(
 def warm_compiled_nerd(
     trained: TrainedNeRDModel,
     scene: Any,
+    nerd: NeRDStepModel,
     device: str,
 ) -> None:
     """Compile every causal history length before measuring NeRD latency."""
-    initial_state = trained.codec.read(scene.state_0)
+    initial_state = nerd.codec.read(scene.state_0)
     inputs = np.zeros(
         (1, trained.config.context_frames, *trained.external_input_shape),
         dtype=np.float32,
@@ -186,7 +187,8 @@ def save_comparison(
     """Compose the two rollouts and save the comparison GIF."""
     images: list[Image.Image] = []
     for index, (vbd_frame, nerd_frame) in enumerate(zip(vbd_frames, nerd_frames)):
-        teacher_median = float(np.median(vbd_ms[: index + 1]))
+        teacher_samples = vbd_ms[1 : index + 1] if index else vbd_ms[:1]
+        teacher_median = float(np.median(teacher_samples))
         nerd_samples = nerd_ms[1 : index + 1]
         nerd_median = float(np.median(nerd_samples)) if nerd_samples else None
         left = _overlay(
@@ -257,6 +259,13 @@ def main() -> None:
     trained = TrainedNeRDModel.load(
         args.checkpoint, device=device
     ).compile_for_inference(device=device)
+    if tuple(trained.external_input_shape) != (6,):
+        raise ValueError(
+            "the RJ45 renderer expects a command-only checkpoint with input "
+            f"shape (6,), got {tuple(trained.external_input_shape)}"
+        )
+    if getattr(trained.codec, "reference_frame", None) is not None:
+        raise ValueError("the RJ45 renderer expects a world-frame checkpoint")
 
     viewer = headless_viewer(args.width, args.height)
     try:
@@ -265,11 +274,11 @@ def main() -> None:
             vbd_scene, viewer, args.frames, args.insertion_distance
         )
         nerd_scene = make_scene(viewer)
-        warm_compiled_nerd(trained, nerd_scene, device)
         nerd = trained.as_step_model(
             newton_model=nerd_scene.model,
             device=device,
         )
+        warm_compiled_nerd(trained, nerd_scene, nerd, device)
         nerd_frames, nerd_ms, nerd_seat_errors = render_nerd(
             nerd_scene, viewer, nerd, args.frames, args.insertion_distance
         )

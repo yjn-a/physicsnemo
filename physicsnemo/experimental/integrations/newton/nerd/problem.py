@@ -32,6 +32,8 @@ from physicsnemo.experimental.integrations.newton.distributed import (
     resolve_device,
 )
 from physicsnemo.experimental.integrations.newton.nerd.codecs import (
+    NeRDBodyHeadingFrame,
+    NeRDFixedFrame,
     NeRDStateCodec,
     nerd_state_codec,
 )
@@ -54,13 +56,20 @@ class NeRDProblem:
             ``state[frame]`` to ``state[frame + 1]``). ``frame`` ranges over
             ``[0, steps)``.
         sample_inputs: Optional callable ``sample_inputs(rng, batch_size, frame)``
-            returning the per-frame inputs for ``frame`` as global per-world
+            returning the transition-driving inputs for ``frame`` as global per-world
             features ``[batch_size, features]`` or entity-aligned features
             ``[batch_size, entities, features]``. Omit it for autonomous
-            dynamics. The callable may close over application state when inputs
-            come from a feedback controller. Because the inputs for frame ``i``
-            produce snapshot ``i + 1``, the collected ``inputs`` tensor has
-            exactly one fewer frame than ``states``.
+            dynamics.
+        observe_inputs: Optional callable ``observe_inputs(sampled_inputs, frame)``
+            invoked at the current state before :attr:`advance`. It may read live
+            state, controls, or contacts through a closure and must return the
+            exact model features to store. This separates controls that drive the
+            teacher from observations consumed by NeRD. When omitted, the sampled
+            inputs are stored directly.
+
+    The sampled inputs for frame ``i`` drive the transition to snapshot ``i + 1``.
+    Therefore, the collected ``inputs`` tensor always has one fewer frame than
+    ``states``.
     """
 
     codec: NeRDStateCodec
@@ -71,6 +80,7 @@ class NeRDProblem:
     name: str = "Newton"
     environment: Any | None = None
     frame_dt: float | None = None
+    observe_inputs: Callable[[torch.Tensor, int], Any] | None = None
 
     @property
     def batch_size(self) -> int:
@@ -86,7 +96,9 @@ class NeRDProblem:
         randomize: Callable[[NewtonEnv, np.random.Generator], None] | None = None,
         sample_inputs: Callable[[np.random.Generator, int, int], Any] | None = None,
         apply_inputs: Callable[[NewtonEnv, torch.Tensor, int, int], None] | None = None,
-        robot_centric: bool = True,
+        observe_inputs: Callable[[NewtonEnv, torch.Tensor, int], Any] | None = None,
+        joint_robot_centric: bool = True,
+        body_reference_frame: NeRDFixedFrame | NeRDBodyHeadingFrame | None = None,
         name: str = "Newton",
     ) -> NeRDProblem:
         """Adapt a standard :class:`NewtonEnv` lifecycle to NeRD.
@@ -98,11 +110,25 @@ class NeRDProblem:
         that refresh only runs when ``env.collide_on_reset`` is set.
         ``apply_inputs`` runs after force clearing before every solver substep,
         so it works for control fields as well as state forces.
+        ``observe_inputs`` runs before the teacher frame and may combine sampled
+        controls with state-derived features. Contact-conditioned callbacks should
+        refresh collision detection before reading contacts; use
+        :meth:`NeRDRigidContactInput.read_env` for that common case.
+        ``joint_robot_centric`` applies only to inferred joint-coordinate codecs.
+        Inferred body codecs remain in world coordinates unless
+        ``body_reference_frame`` explicitly supplies a fixed-environment or
+        moving-body frame. An explicitly supplied codec owns its frame
+        configuration.
         """
         codec = (
             state_codec
             if isinstance(state_codec, NeRDStateCodec)
-            else nerd_state_codec(env.model, state_codec, robot_centric=robot_centric)
+            else nerd_state_codec(
+                env.model,
+                state_codec,
+                joint_robot_centric=joint_robot_centric,
+                body_reference_frame=body_reference_frame,
+            )
         )
 
         def reset_env(rng: np.random.Generator) -> None:
@@ -130,12 +156,18 @@ class NeRDProblem:
 
             env.step(before_substep=before_substep)
 
+        def observe_env(inputs: torch.Tensor, frame: int) -> Any:
+            if observe_inputs is None:
+                return inputs
+            return observe_inputs(env, inputs, frame)
+
         return cls(
             codec=codec,
             get_state=lambda: env.state,
             reset=reset_env,
             advance=advance_env,
             sample_inputs=sample_inputs,
+            observe_inputs=observe_env if observe_inputs is not None else None,
             name=name,
             environment=env,
             frame_dt=env.frame_dt,
@@ -248,6 +280,7 @@ def collect_nerd_trajectories(
     input_batches: list[torch.Tensor] = []
     collected = 0
     rejected = 0
+    sampled_input_shape: tuple[int, ...] | None = None
     external_input_shape: tuple[int, ...] | None = None
 
     while collected < local_target:
@@ -273,15 +306,37 @@ def collect_nerd_trajectories(
                         "sample_inputs must return shape "
                         "[problem.batch_size, *external_input_shape]"
                     )
-            if external_input_shape is None:
-                external_input_shape = tuple(frame_inputs.shape[1:])
-            elif tuple(frame_inputs.shape[1:]) != external_input_shape:
+            if sampled_input_shape is None:
+                sampled_input_shape = tuple(frame_inputs.shape[1:])
+            elif tuple(frame_inputs.shape[1:]) != sampled_input_shape:
                 raise ValueError(
                     "sample_inputs must return a consistent shape; "
-                    f"expected {external_input_shape}, "
+                    f"expected {sampled_input_shape}, "
                     f"got {tuple(frame_inputs.shape[1:])}"
                 )
-            inputs.append(frame_inputs.clone())
+            model_inputs = (
+                frame_inputs
+                if problem.observe_inputs is None
+                else torch.as_tensor(
+                    problem.observe_inputs(frame_inputs, frame),
+                    device=torch_device,
+                    dtype=torch.float32,
+                )
+            )
+            if model_inputs.ndim < 2 or model_inputs.shape[0] != problem.batch_size:
+                raise ValueError(
+                    "observe_inputs must return shape "
+                    "[problem.batch_size, *external_input_shape]"
+                )
+            if external_input_shape is None:
+                external_input_shape = tuple(model_inputs.shape[1:])
+            elif tuple(model_inputs.shape[1:]) != external_input_shape:
+                raise ValueError(
+                    "collected model inputs must have a consistent shape; "
+                    f"expected {external_input_shape}, "
+                    f"got {tuple(model_inputs.shape[1:])}"
+                )
+            inputs.append(model_inputs.clone())
             problem.advance(frame_inputs, frame)
             snapshots.append(
                 problem.codec.read(problem.get_state()).to(

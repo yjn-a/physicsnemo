@@ -190,14 +190,31 @@ learned_step = trained.as_step_model(
 
 The integration intentionally does not prescribe what an input means. It can be
 torque, target pose, material features, per-body force, per-particle features,
-contact flags, or any example-defined tensor. `NeRDControlInput` handles the
-common case where collection writes, and deployment reads, one named Newton
-control field. Other applications provide an `input_from_step` callback that
-returns the exact tensor shape used for training; returning the Newton `Control`
-object itself is not valid. A feedback controller can be captured by the
-callback. Runs with custom controllers, multiple solvers, or unusual frame logic
-can construct `NeRDProblem(codec, get_state, reset, advance, sample_inputs)`
-directly.
+or any example-defined tensor. `NeRDControlInput` handles one named Newton
+control field. `NeRDRigidContactInput` reduces variable-length rigid contacts to
+fixed per-body counts, mean normals, and mean body-frame points, while
+`concatenate_nerd_inputs` combines global and entity-aligned features. Other
+applications can use `NeRDProblem.observe_inputs` to separate controls that
+advance the teacher from state-derived model observations. During collection,
+`NeRDRigidContactInput.read_env` refreshes contacts before encoding them.
+Deployment provides an `input_from_step` callback that returns the exact tensor
+shape used for training; returning the Newton `Control` object itself is not
+valid. Contact-conditioned deployment must keep collision detection enabled and
+derive contacts from the current predicted state rather than replaying recorded
+teacher contacts. Because training contacts are usually observed from teacher
+states, contact-conditioned autoregressive deployment may also require rollout
+or on-policy data to avoid closed-loop distribution shift.
+
+`NeRDBodyStateCodec` makes its coordinate frame explicit. World coordinates are
+the default. Use `NeRDFixedFrame` for a fixture, terrain, socket, or other static
+environment so the model retains body position relative to collision geometry.
+Use `NeRDBodyHeadingFrame` only when translating the body and changing its
+heading together with the complete environment leaves the dynamics unchanged.
+Removing a non-symmetry makes different physical states indistinguishable and
+cannot be repaired by contact features, especially before contact begins.
+Transform world-frame vectors and points with `world_vectors_to_model_frame` and
+`world_points_to_model_frame` so application inputs use the same coordinates as
+the encoded state.
 
 Device placement is also optional: collection follows the Newton state, training
 follows the data, and an active distributed run uses its rank-local device.

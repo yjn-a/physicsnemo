@@ -29,7 +29,9 @@ from physicsnemo.experimental.integrations.newton.nerd.codecs.composite import (
     NeRDCompositeStateCodec,
 )
 from physicsnemo.experimental.integrations.newton.nerd.codecs.entity import (
+    NeRDBodyHeadingFrame,
     NeRDBodyStateCodec,
+    NeRDFixedFrame,
     NeRDParticleStateCodec,
 )
 from physicsnemo.experimental.integrations.newton.nerd.codecs.joint import (
@@ -41,7 +43,8 @@ def nerd_state_codec(
     model: Any,
     representation: str | Sequence[str] = "auto",
     *,
-    robot_centric: bool = True,
+    joint_robot_centric: bool = True,
+    body_reference_frame: NeRDFixedFrame | NeRDBodyHeadingFrame | None = None,
 ) -> NeRDStateCodec:
     """Build a ready NeRD state codec from a finalized Newton model.
 
@@ -49,19 +52,32 @@ def nerd_state_codec(
     builds particle/body entity codecs from the dynamic state families present.
     Coupled particle-body scenes become a composite codec. Pass an explicit
     representation or sequence such as ``("joint", "particle")`` when the
-    desired learned state is ambiguous.
+    desired learned state is ambiguous. ``joint_robot_centric`` controls only
+    generalized joint coordinates. Maximal-coordinate body state uses Newton
+    world coordinates unless ``body_reference_frame`` explicitly supplies a
+    fixed-environment or moving-body frame. Particle components remain in world
+    coordinates; coupled applications that need transformed particle state
+    should provide a custom codec.
     """
     if not isinstance(representation, str):
         return NeRDCompositeStateCodec(
             *(
-                nerd_state_codec(model, item, robot_centric=robot_centric)
+                nerd_state_codec(
+                    model,
+                    item,
+                    joint_robot_centric=joint_robot_centric,
+                    body_reference_frame=body_reference_frame,
+                )
                 for item in representation
             )
         )
     if representation == "joint":
-        return NeRDJointStateCodec(model, robot_centric=robot_centric)
+        return NeRDJointStateCodec(model, robot_centric=joint_robot_centric)
     if representation == "body":
-        return NeRDBodyStateCodec(model)
+        return NeRDBodyStateCodec(
+            model,
+            reference_frame=body_reference_frame,
+        )
     if representation == "particle":
         return NeRDParticleStateCodec(model)
     if representation != "auto":
@@ -75,9 +91,14 @@ def nerd_state_codec(
         and int(getattr(model, "joint_count", 0)) > 0
     )
     if has_generalized_state:
-        joint = NeRDJointStateCodec(model, robot_centric=robot_centric)
-        if robot_centric and joint.layout.root_is_free:
-            components.append(NeRDBodyStateCodec(model))
+        joint = NeRDJointStateCodec(model, robot_centric=joint_robot_centric)
+        if joint_robot_centric and joint.layout.root_is_free:
+            components.append(
+                NeRDBodyStateCodec(
+                    model,
+                    reference_frame=body_reference_frame,
+                )
+            )
         else:
             components.append(joint)
     # The _has_per_world_entities gate is a coarser presence check than the
@@ -90,7 +111,12 @@ def nerd_state_codec(
         if _has_per_world_entities(model, "particle"):
             components.append(NeRDParticleStateCodec(model))
         if not has_generalized_state and _has_per_world_entities(model, "body"):
-            components.append(NeRDBodyStateCodec(model))
+            components.append(
+                NeRDBodyStateCodec(
+                    model,
+                    reference_frame=body_reference_frame,
+                )
+            )
     except ValueError as error:
         raise ValueError(
             "could not infer a NeRD state representation from this Newton model "

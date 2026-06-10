@@ -30,19 +30,17 @@ same :mod:`physicsnemo.experimental.integrations.newton.nerd` workflow as other 
 from __future__ import annotations
 
 import argparse
-import gc
 import time
-import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import matplotlib.pyplot as plt
-import newton
 import numpy as np
 import torch
 import warp as wp
-from _rj45_common import load_rj45_scene, smoothstep
+from _rj45_common import smoothstep
+from rj45_scene import BatchedRJ45Scene
 
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.experimental.integrations.newton import (
@@ -64,19 +62,9 @@ def _rank_world_size() -> tuple[int, int]:
     return 0, 1
 
 
-def make_scene(device: str) -> Any:
-    """Build the RJ45 plug scene headless on this rank's device."""
-    wp.set_device(device)
-    viewer = newton.viewer.ViewerNull(num_frames=1)
-    viewer.gizmo_is_using = True
-    viewer.picking = types.SimpleNamespace(
-        pick_body=wp.array([-1], dtype=int, device=wp.get_device())
-    )
-    scene = load_rj45_scene()[0](viewer)
-    viewer.picking = types.SimpleNamespace(
-        pick_body=wp.array([-1], dtype=int, device=scene.model.device)
-    )
-    return scene
+def make_scene(world_count: int, device: str) -> BatchedRJ45Scene:
+    """Build a replicated RJ45 VBD scene on this rank's device."""
+    return BatchedRJ45Scene(world_count, device)
 
 
 def _local_count(global_count: int, rank: int, world_size: int) -> int:
@@ -87,14 +75,18 @@ def _local_count(global_count: int, rank: int, world_size: int) -> int:
 def _local_dataset_counts(args: argparse.Namespace) -> tuple[int, int]:
     """Return this rank's train and validation trajectory counts."""
     rank, world_size = _rank_world_size()
-    max_validation_count = args.trajectories - world_size
-    if max_validation_count < 1:
+    minimum_count = 2 * world_size
+    if args.trajectories < minimum_count:
         raise ValueError(
-            f"trajectories ({args.trajectories}) must exceed the distributed "
-            f"world size ({world_size}) so every rank has training data and the "
-            "global dataset has a held-out trajectory"
+            f"trajectories ({args.trajectories}) must be at least twice the "
+            f"distributed world size ({world_size}) so every rank receives both "
+            "training and held-out trajectories"
         )
-    validation_count = max(1, int(round(args.trajectories * args.val_fraction)))
+    max_validation_count = args.trajectories - world_size
+    validation_count = max(
+        world_size,
+        int(round(args.trajectories * args.val_fraction)),
+    )
     validation_count = min(validation_count, max_validation_count)
     training_count = args.trajectories - validation_count
     return (
@@ -107,24 +99,15 @@ def collect_teacher(
     args: argparse.Namespace,
     device: str,
 ) -> tuple[Any, NeRDBodyStateCodec, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Collect this rank's shard of randomized contact-rich VBD trajectories."""
+    """Collect the serially defined trajectory set in parallel Newton worlds."""
     rank, world_size = _rank_world_size()
     local_training_count, local_validation_count = _local_dataset_counts(args)
     trajectory_count = local_training_count + local_validation_count
     rng = np.random.default_rng(args.seed + rank * 1_000_003)
-    all_states, all_commands, all_step_ms = [], [], []
-    scene = make_scene(device)
-    codec = NeRDBodyStateCodec(scene.model)
-    rest = np.asarray(scene._rest_pos, dtype=np.float32)
-
-    for trajectory in range(trajectory_count):
-        if trajectory:
-            # The viewer and scene form reference cycles. Finalizing their texture
-            # objects during the next scene's CUDA capture invalidates that capture.
-            del scene
-            gc.collect()
-            wp.synchronize()
-            scene = make_scene(device)
+    world_batch_size = min(args.world_batch_size, trajectory_count)
+    parameters = []
+    # Preserve the original serial RNG sequence; batching changes execution only.
+    for _ in range(trajectory_count):
         insertion_focused = rng.random() < args.insertion_focus_fraction
         if insertion_focused:
             x_amplitude = rng.uniform(-args.focus_xy_jitter, args.focus_xy_jitter)
@@ -134,54 +117,99 @@ def collect_teacher(
             x_amplitude = rng.uniform(-args.xy_jitter, args.xy_jitter)
             z_amplitude = rng.uniform(-args.z_jitter, args.z_jitter)
             insertion = rng.uniform(args.insert_min, args.insert_max)
-        phase_shift = rng.uniform(0.0, 2.0 * np.pi)
+        parameters.append(
+            (
+                insertion_focused,
+                x_amplitude,
+                z_amplitude,
+                insertion,
+                rng.uniform(0.0, 2.0 * np.pi),
+            )
+        )
+
+    all_states, all_commands, all_step_ms = [], [], []
+    scene = make_scene(world_batch_size, device)
+    codec = NeRDBodyStateCodec(scene.model)
+    collected = 0
+
+    while collected < trajectory_count:
+        if collected:
+            scene.reset()
+        take = min(world_batch_size, trajectory_count - collected)
+        batch_parameters = parameters[collected : collected + take]
+        batch_parameters.extend([batch_parameters[-1]] * (world_batch_size - take))
+        insertion_focused = np.asarray(
+            [values[0] for values in batch_parameters], dtype=bool
+        )
+        x_amplitude = np.asarray([values[1] for values in batch_parameters])
+        z_amplitude = np.asarray([values[2] for values in batch_parameters])
+        insertion = np.asarray([values[3] for values in batch_parameters])
+        phase_shift = np.asarray([values[4] for values in batch_parameters])
         states = torch.empty(
-            (args.frames, *codec.state_shape),
+            (world_batch_size, args.frames, *codec.state_shape),
             dtype=torch.float32,
             device=device,
         )
-        commands = np.empty((args.frames, 6), dtype=np.float32)
-        step_ms = np.empty(args.frames, dtype=np.float64)
-        previous_delta = np.zeros(3, dtype=np.float32)
+        commands = torch.empty(
+            (world_batch_size, args.frames, 6),
+            dtype=torch.float32,
+            device=device,
+        )
+        step_ms = torch.empty(
+            (world_batch_size, args.frames),
+            dtype=torch.float64,
+            device=device,
+        )
+        previous_delta = np.zeros((world_batch_size, 3), dtype=np.float32)
 
         for frame in range(args.frames):
             phase = frame / max(args.frames - 1, 1)
             progress = smoothstep(min(phase * 1.25, 1.0))
             wobble = np.sin(2.0 * np.pi * phase + phase_shift)
-            alignment = (
-                1.0 - smoothstep(min(phase * 4.0, 1.0)) if insertion_focused else 1.0
+            alignment = np.where(
+                insertion_focused,
+                1.0 - smoothstep(min(phase * 4.0, 1.0)),
+                1.0,
             )
-            delta = np.asarray(
+            delta = np.stack(
                 (
                     x_amplitude * wobble * alignment,
                     insertion * progress,
                     z_amplitude * np.sin(np.pi * phase + 0.5 * phase_shift) * alignment,
                 ),
-                dtype=np.float32,
-            )
-            scene.gizmo_tf[:] = wp.transform(
-                wp.vec3(*(rest + delta).tolist()), wp.quat_identity()
+                axis=-1,
+            ).astype(np.float32)
+            delta_tensor = torch.as_tensor(delta, device=device)
+            scene.set_targets(scene.rest_positions + delta_tensor)
+            commands[:, frame].copy_(
+                torch.as_tensor(
+                    np.concatenate((delta, delta - previous_delta), axis=-1),
+                    device=device,
+                )
             )
             start = time.perf_counter()
             scene.step()
             wp.synchronize()
-            step_ms[frame] = (time.perf_counter() - start) * 1000.0
-            states[frame].copy_(codec.read(scene.state_0)[0])
-            commands[frame] = np.concatenate((delta, delta - previous_delta))
+            step_ms[:, frame] = (time.perf_counter() - start) * 1000.0
+            states[:, frame].copy_(codec.read(scene.state_0))
             previous_delta = delta
 
-        all_states.append(states)
-        all_commands.append(commands)
-        all_step_ms.append(step_ms)
+        all_states.append(states[:take])
+        all_commands.append(commands[:take])
+        all_step_ms.append(step_ms[:take])
+        collected += take
         if rank == 0:
-            print(f"teacher trajectory {trajectory + 1}/{trajectory_count} on rank 0")
+            print(
+                f"teacher trajectories {collected}/{trajectory_count} on rank 0 "
+                f"({world_batch_size} Newton worlds per frame)"
+            )
 
     return (
         scene,
         codec,
-        torch.stack(all_states),
-        torch.as_tensor(np.stack(all_commands), device=device),
-        torch.as_tensor(np.stack(all_step_ms), device=device),
+        torch.cat(all_states),
+        torch.cat(all_commands),
+        torch.cat(all_step_ms),
     )
 
 
@@ -224,11 +252,11 @@ class RJ45Evaluation:
 
     @property
     def speedup(self) -> float:
-        """Return the synchronized VBD-to-NeRD step-latency ratio."""
+        """Return the synchronized VBD-to-NeRD batched-frame latency ratio."""
         return self.teacher_step_ms / max(self.nerd_step_ms, 1.0e-9)
 
 
-def _benchmark_nerd_step(
+def _benchmark_live_nerd(
     trained: TrainedNeRDModel,
     scene: Any,
     states: torch.Tensor,
@@ -236,25 +264,45 @@ def _benchmark_nerd_step(
     *,
     device: str,
 ) -> torch.Tensor:
-    """Measure live NeRD deployment with the same per-step sync as VBD."""
+    """Measure the live command-conditioned adapter in many-world batches."""
     step_model = trained.as_step_model(
         newton_model=scene.model,
         device=device,
     )
-    step_model.codec.write(scene.state_0, states[0, 0].unsqueeze(0))
+    step_ms = []
+    world_batch_size = step_model.codec.batch_size
+
+    def padded_batch(
+        tensor: torch.Tensor, start_index: int
+    ) -> tuple[torch.Tensor, int]:
+        batch = tensor[start_index : start_index + world_batch_size]
+        valid_count = batch.shape[0]
+        if valid_count < world_batch_size:
+            batch = torch.cat(
+                (
+                    batch,
+                    batch[:1].expand(world_batch_size - valid_count, *batch.shape[1:]),
+                )
+            )
+        return batch, valid_count
+
+    warm_states, _ = padded_batch(states[:, 0], 0)
+    warm_inputs, _ = padded_batch(inputs, 0)
+    step_model.codec.write(scene.state_0, warm_states)
     step_model.reset()
-    for frame in range(inputs.shape[1]):
+    for frame in range(warm_inputs.shape[1]):
         step_model.step_with_inputs(
             scene.state_0,
             scene.state_0,
-            inputs[0, frame : frame + 1],
+            warm_inputs[:, frame],
             dt=scene.frame_dt,
         )
     wp.synchronize()
 
-    step_ms = []
-    for trajectory in range(states.shape[0]):
-        step_model.codec.write(scene.state_0, states[trajectory, 0].unsqueeze(0))
+    for start_index in range(0, states.shape[0], world_batch_size):
+        state_batch, _ = padded_batch(states[:, 0], start_index)
+        input_batch, _ = padded_batch(inputs, start_index)
+        step_model.codec.write(scene.state_0, state_batch)
         wp.synchronize()
         step_model.reset()
         for frame in range(inputs.shape[1]):
@@ -262,7 +310,7 @@ def _benchmark_nerd_step(
             step_model.step_with_inputs(
                 scene.state_0,
                 scene.state_0,
-                inputs[trajectory, frame : frame + 1],
+                input_batch[:, frame],
                 dt=scene.frame_dt,
             )
             wp.synchronize()
@@ -287,44 +335,31 @@ def evaluate_rj45(
 ) -> RJ45Evaluation:
     """Evaluate local held-out shards and reduce metrics through PhysicsNeMo DDP."""
     frame_count, body_count = states.shape[1:3]
-    with torch.inference_mode():
-        trained.rollout(
-            states[:1, 0],
-            inputs[:1],
-            device=device,
-        )
-    if torch.device(device).type != "cpu":
-        torch.accelerator.synchronize(device)
-    frame_square = torch.zeros(frame_count - 1, device=device)
-    total_square = torch.zeros((), device=device)
-    tracked_square = torch.zeros((), device=device)
-    finite_count = torch.zeros((), dtype=torch.int64, device=device)
-    for trajectory in range(states.shape[0]):
-        prediction = trained.rollout(
-            states[trajectory : trajectory + 1, 0],
-            inputs[trajectory : trajectory + 1],
-            device=device,
-        )[0]
-        finite = bool(torch.isfinite(prediction).all())
-        finite_count += int(finite)
-        if finite:
-            error = prediction[1:, :, :3] - states[trajectory, 1:, :, :3]
-            square = error.square()
-            frame_square += square.sum(dim=(1, 2))
-            total_square += square.sum()
-            tracked_square += square[:, tracked_body].sum()
-        else:
-            frame_square.fill_(float("inf"))
-            total_square.fill_(float("inf"))
-            tracked_square.fill_(float("inf"))
-
-    step_time = _benchmark_nerd_step(
+    prediction = trained.rollout(
+        states[:, 0],
+        inputs,
+        device=device,
+    )
+    step_time = _benchmark_live_nerd(
         trained,
         scene,
         states,
         inputs,
         device=device,
     )
+    finite = torch.isfinite(prediction).flatten(start_dim=1).all(dim=1)
+    finite_count = finite.sum(dtype=torch.int64)
+    if bool(finite.all()):
+        error = prediction[:, 1:, :, :3] - states[:, 1:, :, :3]
+        square = error.square()
+        frame_square = square.sum(dim=(0, 2, 3))
+        total_square = square.sum()
+        tracked_square = square[:, :, tracked_body].sum()
+    else:
+        frame_square = torch.full((frame_count - 1,), float("inf"), device=device)
+        total_square = torch.full((), float("inf"), device=device)
+        tracked_square = torch.full((), float("inf"), device=device)
+
     teacher_samples = teacher_step_ms[:, 1:]
     teacher_time = torch.stack(
         (teacher_samples.sum(), teacher_samples.new_tensor(teacher_samples.numel()))
@@ -373,20 +408,25 @@ def format_report(evaluation: RJ45Evaluation, trained: TrainedNeRDModel) -> str:
         ("inference", history.get("inference_compile_mode", "eager")),
         ("training trajectories", f"{history.get('trajectory_count', 0):,}"),
         ("optimizer updates", f"{history.get('optimizer_updates', 0):,}"),
+        (
+            "parallel Newton worlds / frame",
+            str(history.get("newton_world_batch_size", 1)),
+        ),
         ("held-out trajectories", str(evaluation.held_out_trajectories)),
         ("free-running frames / trajectory", str(evaluation.rollout_frames)),
         ("body-position RMSE vs VBD (mm)", f"{evaluation.body_rmse_mm:.4f}"),
         ("plug-position RMSE vs VBD (mm)", f"{evaluation.tracked_body_rmse_mm:.4f}"),
         ("finite held-out trajectories", f"{evaluation.finite_fraction * 100:.0f}%"),
-        ("VBD teacher step (ms)", f"{evaluation.teacher_step_ms:.2f}"),
-        ("NeRD live deployment step (ms)", f"{evaluation.nerd_step_ms:.2f}"),
-        ("synchronized per-step speedup", f"{evaluation.speedup:.1f}x"),
+        ("VBD batched frame (ms)", f"{evaluation.teacher_step_ms:.2f}"),
+        ("NeRD live batched frame (ms)", f"{evaluation.nerd_step_ms:.2f}"),
+        ("synchronized batched-frame speedup", f"{evaluation.speedup:.1f}x"),
     ]
     table = "\n".join(f"| {label} | {value} |" for label, value in rows)
     return (
         "## Newton RJ45: entity-aware NeRD dynamics\n\n"
-        "The standard `fit_nerd` training contract uses a body-state codec and "
-        "the PhysicsNeMo entity transformer for this contact-rich cable scene.\n\n"
+        "The model uses world-frame rigid-body state, the commanded plug motion, "
+        "and the PhysicsNeMo entity transformer. Latency is measured for the "
+        "reported number of parallel Newton worlds.\n\n"
         f"| metric | value |\n| --- | ---: |\n{table}\n"
     )
 
@@ -398,6 +438,21 @@ def run(args: argparse.Namespace) -> str:
     if torch.device(device).type == "cuda":
         torch.set_float32_matmul_precision("high")
     rank, _ = _rank_world_size()
+    log = print if rank == 0 else (lambda _message: None)
+    trained = None
+    if args.load_checkpoint is not None:
+        trained = TrainedNeRDModel.load(args.load_checkpoint, device=device)
+        if tuple(trained.external_input_shape) != (6,):
+            raise ValueError(
+                "the RJ45 example expects a command-only checkpoint with input "
+                f"shape (6,), got {tuple(trained.external_input_shape)}"
+            )
+        if getattr(trained.codec, "reference_frame", None) is not None:
+            raise ValueError(
+                "the RJ45 example expects a world-frame body-state checkpoint"
+            )
+        log(f"loaded checkpoint {args.load_checkpoint}")
+
     scene, codec, states, commands, teacher_step_ms = collect_teacher(args, device)
 
     local_training_count, _ = _local_dataset_counts(args)
@@ -411,14 +466,12 @@ def run(args: argparse.Namespace) -> str:
     )
     held_teacher_step_ms = teacher_step_ms[local_training_count:]
     entity_weights = torch.ones(states.shape[2], dtype=torch.float32, device=device)
-    entity_index = codec.indices[0].to(device)
-    plug = int(torch.nonzero(entity_index == scene._plug_body).item())
-    latch = int(torch.nonzero(entity_index == scene._latch_body).item())
+    plug = scene.plug_body_index
+    latch = scene.latch_body_index
     entity_weights[plug] = args.connector_loss_weight
     entity_weights[latch] = args.connector_loss_weight
     loss_weights = entity_weights[:, None].expand(*codec.prediction_shape)
-    log = print if rank == 0 else (lambda _message: None)
-    if args.load_checkpoint is None:
+    if trained is None:
         trained = train_nerd(
             NeRDDataset(
                 states=train_states,
@@ -434,12 +487,17 @@ def run(args: argparse.Namespace) -> str:
             seed=args.seed,
             log=log,
         )
-    else:
-        trained = TrainedNeRDModel.load(args.load_checkpoint, device=device)
-        if is_main_process():
-            log(f"loaded checkpoint {args.load_checkpoint}")
 
     trained.metadata["max_entity_weight"] = float(entity_weights.max())
+    trained.metadata["newton_world_batch_size"] = scene.world_count
+    output = Path(args.output_dir)
+    if is_main_process():
+        output.mkdir(parents=True, exist_ok=True)
+        if args.save_checkpoint:
+            checkpoint = output / "rj45_nerd_model.pt"
+            temporary_checkpoint = checkpoint.with_suffix(".pt.tmp")
+            trained.save(temporary_checkpoint)
+            temporary_checkpoint.replace(checkpoint)
     inference = (
         trained.compile_for_inference(device=device) if args.compile_model else trained
     )
@@ -455,13 +513,9 @@ def run(args: argparse.Namespace) -> str:
     if not is_main_process():
         return ""
     report = format_report(evaluation, inference)
-    output = Path(args.output_dir)
-    output.mkdir(parents=True, exist_ok=True)
     (output / "rj45_nerd_report.md").write_text(report, encoding="utf-8")
     scorecard = output / "rj45_nerd.png"
     plot_report(evaluation, inference.metadata, scorecard)
-    if args.save_checkpoint:
-        trained.save(output / "rj45_nerd_model.pt")
     return report
 
 
@@ -482,6 +536,7 @@ def plot_report(evaluation, history, path: Path) -> None:
         f"Trained checkpoint | {history.get('optimizer_updates', 0):,} optimizer updates | "
         f"inference {history.get('inference_compile_mode', 'eager')} | "
         f"distributed world size {history.get('distributed_world_size', 1)} | "
+        f"{history.get('newton_world_batch_size', 1)} Newton worlds / frame | "
         f"{history.get('max_entity_weight', 1.0):g}x max entity loss weight | "
         f"{evaluation.rollout_frames}-step frame-zero free-running evaluation",
         ha="center",
@@ -519,8 +574,8 @@ def plot_report(evaluation, history, path: Path) -> None:
     )
     axes[2].bar_label(bars, fmt="%.2f")
     axes[2].set(
-        title="Synchronized per-step latency",
-        ylabel="ms / step",
+        title="Synchronized batched-frame latency",
+        ylabel=(f"ms / {history.get('newton_world_batch_size', 1)}-world frame"),
         yscale="log",
     )
     axes[2].text(
@@ -582,6 +637,12 @@ def parse_args() -> argparse.Namespace:
         default=Path(__file__).parent / "outputs" / "rj45_nerd",
     )
     parser.add_argument("--trajectories", type=int, default=16)
+    parser.add_argument(
+        "--world-batch-size",
+        type=int,
+        default=8,
+        help="independent RJ45 worlds advanced by each 60 Hz frame",
+    )
     parser.add_argument("--frames", type=int, default=160)
     parser.add_argument("--insert-min", type=float, default=0.0)
     parser.add_argument("--insert-max", type=float, default=0.042)
@@ -639,6 +700,8 @@ def parse_args() -> argparse.Namespace:
     preset.add_argument("--smoke", action="store_true")
     preset.add_argument("--full", action="store_true")
     args = parser.parse_args()
+    if args.world_batch_size <= 0:
+        parser.error("--world-batch-size must be positive")
     if args.smoke:
         return _apply_smoke(args)
     return _apply_full(args) if args.full else args
