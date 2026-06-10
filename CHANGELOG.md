@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Adds Point-Transformer local vector-attention blocks to `physicsnemo.nn`.
 - Adds `farthest_point_sampling` to `physicsnemo.nn.functional`, a greedy
   farthest-point sampling (FPS) functional for point clouds.
 - Adds `FourierPositionalEmbedding` to `physicsnemo.nn`, a deterministic
