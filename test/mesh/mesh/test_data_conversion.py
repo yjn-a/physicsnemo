@@ -22,8 +22,58 @@ and compute backends, ensuring correct averaging and preservation of data types.
 
 import pytest
 import torch
+from tensordict import TensorDict
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor.placement_types import Shard
 
+from physicsnemo.distributed import DistributedManager
+from physicsnemo.domain_parallel import ST_AVAILABLE, ShardTensor, scatter_tensor
 from physicsnemo.mesh.mesh import Mesh
+from test.mesh.tensor_mode_testing import (
+    convert_mesh_data_for_active_mode,
+    to_dense_tensor_for_active_mode,
+)
+
+
+def _to_dense_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Materialize ShardTensor values for robust assertions."""
+    return to_dense_tensor_for_active_mode(tensor)
+
+
+def _assert_allclose(a: torch.Tensor, b: torch.Tensor, **kwargs) -> None:
+    """Assert approximate equality after materializing distributed tensors."""
+    assert torch.allclose(_to_dense_tensor(a), _to_dense_tensor(b), **kwargs)
+
+
+def _assert_equal(a: torch.Tensor, b: torch.Tensor) -> None:
+    """Assert exact equality after materializing distributed tensors."""
+    assert torch.equal(_to_dense_tensor(a), _to_dense_tensor(b))
+
+
+def make_mesh(
+    *,
+    points: torch.Tensor,
+    cells: torch.Tensor | None = None,
+    point_data: TensorDict | dict[str, object] | None = None,
+    cell_data: TensorDict | dict[str, object] | None = None,
+    global_data: TensorDict | dict[str, object] | None = None,
+) -> Mesh:
+    """Create a Mesh; the global mesh tensor-mode fixture converts inputs."""
+    return Mesh(
+        points=points,
+        cells=cells,
+        point_data=point_data,
+        cell_data=cell_data,
+        global_data=global_data,
+    )
+
+
+def _convert_new_data_tensor_for_active_mode(
+    value: torch.Tensor, mesh: Mesh
+) -> torch.Tensor:
+    """Convert post-construction mesh data assignments to the active test mode."""
+    return convert_mesh_data_for_active_mode(value, mesh)
+
 
 ### Helper Functions ###
 
@@ -83,7 +133,7 @@ def create_simple_mesh(
     else:
         raise ValueError(f"Unsupported {n_manifold_dims=}")
 
-    return Mesh(points=points, cells=cells)
+    return make_mesh(points=points, cells=cells)
 
 
 def assert_on_device(tensor: torch.Tensor, expected_device: str) -> None:
@@ -117,7 +167,7 @@ class TestCellDataToPointData:
                 [1, 3, 2],
             ]
         )
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             cell_data={"temperature": torch.tensor([100.0, 200.0])},
@@ -132,20 +182,20 @@ class TestCellDataToPointData:
 
         ### Check point data values
         # Point 0: only in cell 0 -> 100.0
-        assert torch.allclose(result.point_data["temperature"][0], torch.tensor(100.0))
+        _assert_allclose(result.point_data["temperature"][0], torch.tensor(100.0))
         # Point 1: in cells 0 and 1 -> (100 + 200) / 2 = 150.0
-        assert torch.allclose(result.point_data["temperature"][1], torch.tensor(150.0))
+        _assert_allclose(result.point_data["temperature"][1], torch.tensor(150.0))
         # Point 2: in cells 0 and 1 -> 150.0
-        assert torch.allclose(result.point_data["temperature"][2], torch.tensor(150.0))
+        _assert_allclose(result.point_data["temperature"][2], torch.tensor(150.0))
         # Point 3: only in cell 1 -> 200.0
-        assert torch.allclose(result.point_data["temperature"][3], torch.tensor(200.0))
+        _assert_allclose(result.point_data["temperature"][3], torch.tensor(200.0))
 
     def test_multidimensional_data(self):
         """Test conversion of multi-dimensional cell data."""
         ### Create mesh with vector cell data
         points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         cells = torch.tensor([[0, 1, 2]])
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             cell_data={"velocity": torch.tensor([[1.0, 2.0, 3.0]])},
@@ -157,17 +207,51 @@ class TestCellDataToPointData:
         ### All points should get the same vector
         assert result.point_data["velocity"].shape == (3, 3)
         for i in range(3):
-            assert torch.allclose(
+            _assert_allclose(
                 result.point_data["velocity"][i],
                 torch.tensor([1.0, 2.0, 3.0]),
             )
+
+    def test_nested_tensordict_data(self):
+        """Test conversion of nested TensorDict cell data."""
+        points = torch.tensor(
+            [
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [0.0, 1.0],
+                [1.0, 1.0],
+            ]
+        )
+        cells = torch.tensor(
+            [
+                [0, 1, 2],
+                [1, 3, 2],
+            ]
+        )
+        cell_data = TensorDict(
+            {
+                "flow": TensorDict(
+                    {"temperature": torch.tensor([100.0, 200.0])},
+                    batch_size=[2],
+                )
+            },
+            batch_size=[2],
+        )
+        mesh = make_mesh(points=points, cells=cells, cell_data=cell_data)
+
+        result = mesh.cell_data_to_point_data()
+
+        _assert_allclose(
+            result.point_data["flow", "temperature"],
+            torch.tensor([100.0, 150.0, 150.0, 200.0]),
+        )
 
     def test_preserves_original_data(self):
         """Test that original cell data is preserved."""
         points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         cells = torch.tensor([[0, 1, 2]])
         original_value = torch.tensor([42.0])
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             cell_data={"value": original_value.clone()},
@@ -176,13 +260,13 @@ class TestCellDataToPointData:
         result = mesh.cell_data_to_point_data()
 
         ### Original cell data unchanged
-        assert torch.allclose(result.cell_data["value"], original_value)
+        _assert_allclose(result.cell_data["value"], original_value)
 
     def test_key_conflict_raises_error(self):
         """Test that duplicate keys raise error by default."""
         points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         cells = torch.tensor([[0, 1, 2]])
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             point_data={"value": torch.tensor([1.0, 2.0, 3.0])},
@@ -197,7 +281,7 @@ class TestCellDataToPointData:
         """Test that overwrite_keys=True allows overwriting."""
         points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         cells = torch.tensor([[0, 1, 2]])
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             point_data={"value": torch.tensor([1.0, 2.0, 3.0])},
@@ -208,7 +292,7 @@ class TestCellDataToPointData:
         result = mesh.cell_data_to_point_data(overwrite_keys=True)
 
         ### Point data should be overwritten
-        assert torch.allclose(
+        _assert_allclose(
             result.point_data["value"], torch.tensor([100.0, 100.0, 100.0])
         )
 
@@ -216,7 +300,7 @@ class TestCellDataToPointData:
         """Test that cached properties (under "_cache") are skipped."""
         points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         cells = torch.tensor([[0, 1, 2]])
-        mesh = Mesh(points=points, cells=cells)
+        mesh = make_mesh(points=points, cells=cells)
 
         ### Access a cached property
         _ = mesh.cell_centroids  # This creates cache
@@ -226,6 +310,75 @@ class TestCellDataToPointData:
 
         ### Cached property should not be in point_data (should not leak from cell_data)
         assert result._cache.get(("point", "centroids"), None) is None
+
+
+@pytest.mark.multigpu_static
+def test_cell_data_to_point_data_multirank_sharded(
+    distributed_mesh: DeviceMesh,
+) -> None:
+    """Test cell-to-point conversion with cell data sharded across ranks."""
+    if not ST_AVAILABLE or ShardTensor is None or scatter_tensor is None:
+        pytest.skip("ShardTensor runtime is unavailable in this environment")
+
+    dm = DistributedManager()
+    if dm.world_size != 2:
+        pytest.skip("This mesh conversion test expects exactly two ranks")
+
+    points = torch.tensor(
+        [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [1.0, 1.0],
+        ],
+        device=dm.device,
+    )
+    cells = torch.tensor(
+        [
+            [0, 1, 2],
+            [1, 3, 2],
+        ],
+        device=dm.device,
+        dtype=torch.int64,
+    )
+    cell_temperature = torch.tensor([100.0, 200.0], device=dm.device)
+    placements = (Shard(0),)
+
+    mesh = Mesh(
+        points=scatter_tensor(
+            points,
+            global_src=0,
+            mesh=distributed_mesh,
+            placements=placements,
+            global_shape=points.shape,
+            dtype=points.dtype,
+        ),
+        cells=scatter_tensor(
+            cells,
+            global_src=0,
+            mesh=distributed_mesh,
+            placements=placements,
+            global_shape=cells.shape,
+            dtype=cells.dtype,
+        ),
+        cell_data={
+            "temperature": scatter_tensor(
+                cell_temperature,
+                global_src=0,
+                mesh=distributed_mesh,
+                placements=placements,
+                global_shape=cell_temperature.shape,
+                dtype=cell_temperature.dtype,
+            )
+        },
+    )
+
+    result = mesh.cell_data_to_point_data()
+
+    _assert_allclose(
+        result.point_data["temperature"],
+        torch.tensor([100.0, 150.0, 150.0, 200.0], device=dm.device),
+    )
 
 
 class TestPointDataToCellData:
@@ -248,7 +401,7 @@ class TestPointDataToCellData:
                 [1, 3, 2],
             ]
         )
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             point_data={"temperature": torch.tensor([100.0, 200.0, 300.0, 400.0])},
@@ -263,16 +416,16 @@ class TestPointDataToCellData:
 
         ### Check cell data values
         # Cell 0: vertices [0, 1, 2] -> (100 + 200 + 300) / 3 = 200.0
-        assert torch.allclose(result.cell_data["temperature"][0], torch.tensor(200.0))
+        _assert_allclose(result.cell_data["temperature"][0], torch.tensor(200.0))
         # Cell 1: vertices [1, 3, 2] -> (200 + 400 + 300) / 3 = 300.0
-        assert torch.allclose(result.cell_data["temperature"][1], torch.tensor(300.0))
+        _assert_allclose(result.cell_data["temperature"][1], torch.tensor(300.0))
 
     def test_multidimensional_data(self):
         """Test conversion of multi-dimensional point data."""
         ### Create mesh with vector point data
         points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         cells = torch.tensor([[0, 1, 2]])
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             point_data={"velocity": torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])},
@@ -283,14 +436,14 @@ class TestPointDataToCellData:
 
         ### Cell should get average of vertex vectors
         expected = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]).mean(dim=0)
-        assert torch.allclose(result.cell_data["velocity"][0], expected)
+        _assert_allclose(result.cell_data["velocity"][0], expected)
 
     def test_preserves_original_data(self):
         """Test that original point data is preserved."""
         points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         cells = torch.tensor([[0, 1, 2]])
         original_value = torch.tensor([1.0, 2.0, 3.0])
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             point_data={"value": original_value.clone()},
@@ -299,13 +452,13 @@ class TestPointDataToCellData:
         result = mesh.point_data_to_cell_data()
 
         ### Original point data unchanged
-        assert torch.allclose(result.point_data["value"], original_value)
+        _assert_allclose(result.point_data["value"], original_value)
 
     def test_key_conflict_raises_error(self):
         """Test that duplicate keys raise error by default."""
         points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         cells = torch.tensor([[0, 1, 2]])
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             point_data={"value": torch.tensor([1.0, 2.0, 3.0])},
@@ -320,7 +473,7 @@ class TestPointDataToCellData:
         """Test that overwrite_keys=True allows overwriting."""
         points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         cells = torch.tensor([[0, 1, 2]])
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             point_data={"value": torch.tensor([10.0, 20.0, 30.0])},
@@ -332,13 +485,13 @@ class TestPointDataToCellData:
 
         ### Cell data should be overwritten with average of point data
         expected = torch.tensor([10.0, 20.0, 30.0]).mean()
-        assert torch.allclose(result.cell_data["value"], expected)
+        _assert_allclose(result.cell_data["value"], expected)
 
     def test_skips_cached_properties(self):
         """Test that cached properties (under "_cache") are skipped."""
         points = torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
         cells = torch.tensor([[0, 1, 2]])
-        mesh = Mesh(points=points, cells=cells)
+        mesh = make_mesh(points=points, cells=cells)
 
         mesh._cache["point", "test_cached_value"] = torch.tensor([1.0, 2.0, 3.0])
 
@@ -360,7 +513,7 @@ class TestPointDataToCellData:
             ]
         )
         cells = torch.tensor([[0, 1, 2, 3]])
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             point_data={"value": torch.tensor([1.0, 2.0, 3.0, 4.0])},
@@ -371,7 +524,7 @@ class TestPointDataToCellData:
 
         ### Cell value should be average of vertex values
         expected = torch.tensor([1.0, 2.0, 3.0, 4.0]).mean()
-        assert torch.allclose(result.cell_data["value"][0], expected)
+        _assert_allclose(result.cell_data["value"][0], expected)
 
 
 class TestRoundTripConversion:
@@ -388,7 +541,7 @@ class TestRoundTripConversion:
         )
         cells = torch.tensor([[0, 1, 2]])
         original_value = torch.tensor([42.0])
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             cell_data={"value": original_value.clone()},
@@ -399,7 +552,7 @@ class TestRoundTripConversion:
         result = result.point_data_to_cell_data(overwrite_keys=True)
 
         ### For single cell mesh, should recover original value
-        assert torch.allclose(result.cell_data["value"], original_value)
+        _assert_allclose(result.cell_data["value"], original_value)
 
     def test_point_to_cell_to_point(self):
         """Test converting point -> cell -> point."""
@@ -412,7 +565,7 @@ class TestRoundTripConversion:
         )
         cells = torch.tensor([[0, 1, 2]])
         original_values = torch.tensor([10.0, 20.0, 30.0])
-        mesh = Mesh(
+        mesh = make_mesh(
             points=points,
             cells=cells,
             point_data={"value": original_values.clone()},
@@ -424,7 +577,7 @@ class TestRoundTripConversion:
 
         ### For single cell mesh, all points should get the average value
         avg = original_values.mean()
-        assert torch.allclose(result.point_data["value"], torch.tensor([avg, avg, avg]))
+        _assert_allclose(result.point_data["value"], torch.tensor([avg, avg, avg]))
 
 
 ### Parametrized Tests for Exhaustive Dimensional Coverage ###
@@ -451,6 +604,7 @@ class TestDataConversionParametrized:
 
         # Add scalar cell data
         cell_values = torch.arange(mesh.n_cells, dtype=torch.float32, device=device)
+        cell_values = _convert_new_data_tensor_for_active_mode(cell_values, mesh)
         mesh.cell_data["value"] = cell_values
 
         result = mesh.cell_data_to_point_data()
@@ -463,7 +617,7 @@ class TestDataConversionParametrized:
         assert_on_device(result.point_data["value"], device)
 
         # Verify original data preserved
-        assert torch.equal(result.cell_data["value"], cell_values)
+        _assert_equal(result.cell_data["value"], cell_values)
 
     @pytest.mark.parametrize(
         "n_spatial_dims,n_manifold_dims",
@@ -483,6 +637,7 @@ class TestDataConversionParametrized:
 
         # Add scalar point data
         point_values = torch.arange(mesh.n_points, dtype=torch.float32, device=device)
+        point_values = _convert_new_data_tensor_for_active_mode(point_values, mesh)
         mesh.point_data["value"] = point_values
 
         result = mesh.point_data_to_cell_data()
@@ -495,7 +650,7 @@ class TestDataConversionParametrized:
         assert_on_device(result.cell_data["value"], device)
 
         # Verify original data preserved
-        assert torch.equal(result.point_data["value"], point_values)
+        _assert_equal(result.point_data["value"], point_values)
 
     @pytest.mark.parametrize(
         "n_spatial_dims,n_manifold_dims",
@@ -514,6 +669,7 @@ class TestDataConversionParametrized:
 
         # Add vector cell data
         vectors = torch.randn(mesh.n_cells, n_spatial_dims, device=device)
+        vectors = _convert_new_data_tensor_for_active_mode(vectors, mesh)
         mesh.cell_data["velocity"] = vectors
 
         result = mesh.cell_data_to_point_data()
@@ -541,6 +697,7 @@ class TestDataConversionParametrized:
 
         # Add vector point data
         vectors = torch.randn(mesh.n_points, n_spatial_dims, device=device)
+        vectors = _convert_new_data_tensor_for_active_mode(vectors, mesh)
         mesh.point_data["velocity"] = vectors
 
         result = mesh.point_data_to_cell_data()
@@ -598,6 +755,7 @@ class TestDataConversionParametrized:
         cell_values = (
             torch.arange(mesh.n_cells, dtype=torch.float32, device=device) * 10.0
         )
+        cell_values = _convert_new_data_tensor_for_active_mode(cell_values, mesh)
         mesh.cell_data["value"] = cell_values
 
         # Round trip: cell → point → cell

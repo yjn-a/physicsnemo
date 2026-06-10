@@ -30,14 +30,32 @@ import torch
 from physicsnemo.mesh.io.io_pyvista import to_pyvista
 from physicsnemo.mesh.primitives.pyvista_datasets import bunny
 from physicsnemo.mesh.primitives.volumes import sphere_volume
+from test.mesh.tensor_mode_testing import (
+    mesh_to_active_mode,
+    to_dense_tensor_for_active_mode,
+)
 
 ### Constants ###
 
 ATOL = 1e-4
 RTOL = 1e-4
 
-
 ### Helper Functions ###
+
+
+def _to_dense_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Materialize any distributed tensor inputs."""
+    return to_dense_tensor_for_active_mode(tensor)
+
+
+def _assert_allclose(a: torch.Tensor, b: torch.Tensor, **kwargs) -> None:
+    """Assert equality after materializing any distributed tensor inputs."""
+    assert torch.allclose(_to_dense_tensor(a), _to_dense_tensor(b), **kwargs)
+
+
+def _mesh_to_mode(mesh):
+    """Convert a dense fixture mesh to the active tensor mode."""
+    return mesh_to_active_mode(mesh)
 
 
 def assert_normals_equal(
@@ -66,6 +84,7 @@ def assert_normals_equal(
     rtol : float
         Relative tolerance for comparison.
     """
+    mesh_normals = _to_dense_tensor(mesh_normals)
     pv_tensor = torch.from_numpy(pv_normals).float()
 
     ### Identify isolated vertices (zero-length normals in both)
@@ -112,8 +131,9 @@ class TestCellCentroids:
     def test_2d_manifold_bunny(self):
         """Test cell centroids on 2D manifold (triangular surface mesh)."""
         ### Load bunny mesh and convert to PyVista
-        mesh = bunny.load()
-        pv_mesh = to_pyvista(mesh)
+        dense_mesh = bunny.load()
+        pv_mesh = to_pyvista(dense_mesh)
+        mesh = _mesh_to_mode(dense_mesh)
 
         ### Compute centroids with both implementations
         mesh_centroids = mesh.cell_centroids  # shape: (n_cells, 3)
@@ -121,16 +141,14 @@ class TestCellCentroids:
 
         ### Compare results
         pv_tensor = torch.from_numpy(pv_centroids).float()
-        assert torch.allclose(mesh_centroids, pv_tensor, atol=ATOL, rtol=RTOL), (
-            f"Cell centroids differ for bunny mesh.\n"
-            f"Max diff: {(mesh_centroids - pv_tensor).abs().max()}"
-        )
+        _assert_allclose(mesh_centroids, pv_tensor, atol=ATOL, rtol=RTOL)
 
     def test_3d_manifold_sphere_volume(self):
         """Test cell centroids on 3D manifold (tetrahedral volume mesh)."""
         ### Load sphere volume mesh and convert to PyVista
-        mesh = sphere_volume.load()
-        pv_mesh = to_pyvista(mesh)
+        dense_mesh = sphere_volume.load()
+        pv_mesh = to_pyvista(dense_mesh)
+        mesh = _mesh_to_mode(dense_mesh)
 
         ### Compute centroids with both implementations
         mesh_centroids = mesh.cell_centroids  # shape: (n_cells, 3)
@@ -138,10 +156,7 @@ class TestCellCentroids:
 
         ### Compare results
         pv_tensor = torch.from_numpy(pv_centroids).float()
-        assert torch.allclose(mesh_centroids, pv_tensor, atol=ATOL, rtol=RTOL), (
-            f"Cell centroids differ for sphere volume mesh.\n"
-            f"Max diff: {(mesh_centroids - pv_tensor).abs().max()}"
-        )
+        _assert_allclose(mesh_centroids, pv_tensor, atol=ATOL, rtol=RTOL)
 
 
 class TestCellAreas:
@@ -150,8 +165,9 @@ class TestCellAreas:
     def test_2d_manifold_bunny(self):
         """Test cell areas on 2D manifold (triangular surface mesh)."""
         ### Load bunny mesh and convert to PyVista
-        mesh = bunny.load()
-        pv_mesh = to_pyvista(mesh)
+        dense_mesh = bunny.load()
+        pv_mesh = to_pyvista(dense_mesh)
+        mesh = _mesh_to_mode(dense_mesh)
 
         ### Compute areas with both implementations
         mesh_areas = mesh.cell_areas  # shape: (n_cells,)
@@ -160,10 +176,7 @@ class TestCellAreas:
 
         ### Compare results
         pv_tensor = torch.from_numpy(pv_areas).float()
-        assert torch.allclose(mesh_areas, pv_tensor, atol=ATOL, rtol=RTOL), (
-            f"Cell areas differ for bunny mesh.\n"
-            f"Max diff: {(mesh_areas - pv_tensor).abs().max()}"
-        )
+        _assert_allclose(mesh_areas, pv_tensor, atol=ATOL, rtol=RTOL)
 
     def test_3d_manifold_sphere_volume(self):
         """Test cell volumes on 3D manifold (tetrahedral volume mesh).
@@ -171,8 +184,9 @@ class TestCellAreas:
         Note: For 3D manifolds, cell_areas returns the volume of each tetrahedron.
         """
         ### Load sphere volume mesh and convert to PyVista
-        mesh = sphere_volume.load()
-        pv_mesh = to_pyvista(mesh)
+        dense_mesh = sphere_volume.load()
+        pv_mesh = to_pyvista(dense_mesh)
+        mesh = _mesh_to_mode(dense_mesh)
 
         ### Compute volumes with both implementations
         mesh_volumes = mesh.cell_areas  # shape: (n_cells,)
@@ -181,10 +195,7 @@ class TestCellAreas:
 
         ### Compare results
         pv_tensor = torch.from_numpy(pv_volumes).float()
-        assert torch.allclose(mesh_volumes, pv_tensor, atol=ATOL, rtol=RTOL), (
-            f"Cell volumes differ for sphere volume mesh.\n"
-            f"Max diff: {(mesh_volumes - pv_tensor).abs().max()}"
-        )
+        _assert_allclose(mesh_volumes, pv_tensor, atol=ATOL, rtol=RTOL)
 
 
 class TestCellNormals:
@@ -196,8 +207,9 @@ class TestCellNormals:
         Cell normals are only defined for codimension-1 manifolds (e.g., triangles in 3D).
         """
         ### Load bunny mesh and convert to PyVista
-        mesh = bunny.load()
-        pv_mesh = to_pyvista(mesh)
+        dense_mesh = bunny.load()
+        pv_mesh = to_pyvista(dense_mesh)
+        mesh = _mesh_to_mode(dense_mesh)
 
         ### Compute normals with both implementations
         mesh_normals = mesh.cell_normals  # shape: (n_cells, 3)
@@ -229,8 +241,9 @@ class TestPointNormals:
         Uses unweighted averaging to match PyVista/VTK behavior.
         """
         ### Load bunny mesh and convert to PyVista
-        mesh = bunny.load()
-        pv_mesh = to_pyvista(mesh)
+        dense_mesh = bunny.load()
+        pv_mesh = to_pyvista(dense_mesh)
+        mesh = _mesh_to_mode(dense_mesh)
 
         ### Compute normals with both implementations
         # Use compute_point_normals with weighting="unweighted" to match PyVista/VTK
