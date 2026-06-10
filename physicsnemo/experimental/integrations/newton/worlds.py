@@ -54,11 +54,13 @@ from physicsnemo.experimental.integrations.newton.data import field_to_torch
 class WorldView:
     """Group a many-world model's flat per-entity arrays by world.
 
-    Args:
-        model: A finalized Newton ``Model`` (built with multiple worlds).
-        entity: Which entity family to group by: ``"particle"`` (default),
-            ``"body"``, ``"shape"``, or ``"joint"``. Pick the one your
-            observation reads (e.g. ``"body"`` for rigid/cable scenes).
+    Parameters
+    ----------
+    model : Any
+        Finalized Newton ``Model`` built with multiple worlds.
+    entity : {"particle", "body", "shape", "joint"}, optional
+        Entity family to group. Select the family read by the observation, such
+        as ``"body"`` for rigid-body or cable scenes.
     """
 
     _WORLD_ATTR = {
@@ -104,14 +106,18 @@ class WorldView:
     ) -> torch.Tensor:
         """Sum ``values`` within each world.
 
-        Args:
-            values: A ``(num_entities, *feature)`` tensor aligned with the entity
-                rows (e.g. ``particles(state).positions``).
-            mask: Optional ``(num_entities,)`` boolean selecting which rows to
-                include (e.g. particles that crossed a plane).
+        Parameters
+        ----------
+        values : torch.Tensor
+            Tensor shaped ``(num_entities, *feature)`` and aligned with the
+            entity rows, such as ``particles(state).positions``.
+        mask : torch.Tensor, optional
+            Boolean tensor shaped ``(num_entities,)`` selecting rows to include.
 
-        Returns:
-            A ``(world_count, *feature)`` tensor.
+        Returns
+        -------
+        torch.Tensor
+            Per-world sums shaped ``(world_count, *feature)``.
         """
         values = self._validate_values(values)
         if mask is not None:

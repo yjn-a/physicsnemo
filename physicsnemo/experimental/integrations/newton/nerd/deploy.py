@@ -89,9 +89,17 @@ class TrainedNeRDModel:
         latency. The returned object remains checkpoint-compatible: :meth:`save`
         serializes the original model rather than the compiled runtime wrapper.
 
-        Args:
-            device: Inference device. Defaults to the model's current device.
-            mode: Compilation mode passed to ``torch.compile``.
+        Parameters
+        ----------
+        device : str or torch.device, optional
+            Inference device. Defaults to the model's current device.
+        mode : str, optional
+            Compilation mode passed to :func:`torch.compile`.
+
+        Returns
+        -------
+        TrainedNeRDModel
+            Deployment copy that uses a lazily compiled runtime model.
         """
         if not hasattr(torch, "compile"):
             raise RuntimeError("torch.compile is not available in this PyTorch build")
@@ -436,19 +444,21 @@ class TrainedNeRDModel:
 class NeRDRolloutEvaluation:
     """Generic free-running result against held-out Newton trajectories.
 
-    Attributes:
-        error_by_frame: Per-frame error averaged over finite trajectories. It has
-            length ``steps - 1`` and excludes frame 0 (the supplied initial
-            state, which carries no error), so ``error_by_frame[i]`` is the error
-            of the ``i``-th predicted transition, i.e. it aligns with
-            ``predictions[:, i + 1]`` / ``truth[:, i + 1]``.
-        final_error: ``error_by_frame[-1]``, the last predicted frame's error.
-        mean_error: Mean of ``error_by_frame`` over the predicted transitions
-            only (frame 0 excluded).
-        finite_trajectory_fraction: Fraction of trajectories that stayed finite
-            across all frames.
-        predictions: Free-run predictions with the full ``steps`` frames
-            (frame 0 is the supplied initial state).
+    Attributes
+    ----------
+    error_by_frame : numpy.ndarray
+        Per-frame error averaged over finite trajectories. It has length
+        ``steps - 1`` and excludes frame 0, so ``error_by_frame[i]`` aligns with
+        ``predictions[:, i + 1]`` and ``truth[:, i + 1]``.
+    final_error : float
+        Error at the last predicted frame.
+    mean_error : float
+        Mean error over predicted transitions, excluding frame 0.
+    finite_trajectory_fraction : float
+        Fraction of trajectories that stayed finite across all frames.
+    predictions : torch.Tensor
+        Free-running predictions with all ``steps`` frames, including the
+        supplied initial state at frame 0.
     """
 
     error_by_frame: np.ndarray

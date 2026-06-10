@@ -93,21 +93,26 @@ def differentiable_rollout(
     trajectory and the gradient of the loss w.r.t. an initial-state field,
     straight from the differentiable solver and zero-copy into Torch.
 
-    Args:
-        env: A :class:`NewtonEnv` whose model was finalized with
-            ``requires_grad=True``.
-        steps: Number of frames to roll out. Uses ``env.horizon`` when
-            omitted.
-        loss_fn: Receives the kept per-substep states and returns a scalar Warp
-            loss array (typically by launching a small Warp kernel on the final
-            state).
-        field: Name of the initial-state field to differentiate against (the
-            optimized variable), e.g. ``"particle_qd"`` for an initial velocity.
+    Parameters
+    ----------
+    env : NewtonEnv
+        Environment whose model was finalized with ``requires_grad=True``.
+    loss_fn : Callable[[list[Any]], Any]
+        Function that receives the kept per-substep states and returns a scalar
+        Warp loss array, typically by launching a small Warp kernel on the final
+        state.
+    steps : int, optional
+        Number of frames to roll out. Uses ``env.horizon`` when omitted.
+    field : str, optional
+        Name of the initial-state field to differentiate against, such as
+        ``"particle_qd"`` for an initial velocity.
 
-    Returns:
-        A :class:`DifferentiableRollout` with the observation trajectory, the adjoint
-        ``d(loss)/d(initial field)``, and the scalar loss. All outputs are
-        detached: they are data products of the Warp tape, not Torch autograd.
+    Returns
+    -------
+    DifferentiableRollout
+        Observation trajectory, ``d(loss)/d(initial field)`` adjoint, and scalar
+        loss. All outputs are detached data products of the Warp tape rather
+        than Torch autograd values.
     """
 
     with torch_warp_stream(env.model.device):
@@ -162,27 +167,35 @@ def optimize_field_in_newton(
     design vector must be projected onto the field, map it outside this
     helper.
 
-    Args:
-        env: A :class:`NewtonEnv` finalized with ``requires_grad=True``.
-        loss_fn: Scalar Warp loss over the kept rollout states (typically a small
-            kernel on the final state), matching the loss used to harvest teacher
-            gradients.
-        field: Name of the initial-state field to optimize, e.g. ``"particle_qd"``
-            for an initial velocity.
-        initial: Optional starting value for ``field`` (any array/tensor
-            reshapeable to the field shape). Defaults to the env's current value.
-        optimization_steps: Number of optimizer updates. Each update runs one
-            differentiable rollout.
-        steps: Number of simulated frames per rollout. Uses
-            ``env.horizon`` when omitted.
-        lr: Adam learning rate.
-        betas: Adam betas.
+    Parameters
+    ----------
+    env : NewtonEnv
+        Environment finalized with ``requires_grad=True``.
+    loss_fn : Callable[[list[Any]], Any]
+        Scalar Warp loss over the kept rollout states, matching the loss used to
+        harvest teacher gradients.
+    field : str, optional
+        Name of the initial-state field to optimize, such as ``"particle_qd"``
+        for an initial velocity.
+    initial : Any, optional
+        Starting value for ``field``, reshapeable to the field shape. Defaults
+        to the environment's current value.
+    optimization_steps : int, optional
+        Number of optimizer updates. Each update runs one differentiable
+        rollout.
+    steps : int, optional
+        Number of simulated frames per rollout. Uses ``env.horizon`` when
+        omitted.
+    lr : float, optional
+        Adam learning rate.
+    betas : tuple[float, float], optional
+        Adam beta coefficients.
 
-    Returns:
-        A dict with ``best_params`` (the field value at the lowest objective
-        seen), ``best_loss``, ``initial_loss``, ``optimization_steps``, ``total_ms``,
-        ``solver_evals``, and a per-step ``history`` of
-        ``{step, real_loss, wall_ms, solver_evals}``.
+    Returns
+    -------
+    FieldOptimizationResult
+        Result containing the best field value and loss, initial loss, timing,
+        solver evaluation count, and per-step optimization history.
     """
 
     steps = _resolve_steps(env, steps)
@@ -276,24 +289,31 @@ def optimize_field_in_newton_multistart(
     work. Applications with replicated Newton worlds or separate processes may
     parallelize the independent branches while preserving the same result.
 
-    Args:
-        env: A :class:`NewtonEnv` finalized with ``requires_grad=True``.
-        loss_fn: Scalar Warp loss over the kept rollout states.
-        initials: Sequence or array with one initial field value per leading row.
-        field: Name of the initial-state field to optimize.
-        optimization_steps: Optimizer updates per start.
-        steps: Number of simulated frames per rollout. Uses
-            ``env.horizon`` when omitted.
-        lr: Adam learning rate shared by every branch.
-        betas: Adam betas shared by every branch.
+    Parameters
+    ----------
+    env : NewtonEnv
+        Environment finalized with ``requires_grad=True``.
+    loss_fn : Callable[[list[Any]], Any]
+        Scalar Warp loss over the kept rollout states.
+    initials : Any
+        Sequence or array with one initial field value per leading row.
+    field : str, optional
+        Name of the initial-state field to optimize.
+    optimization_steps : int, optional
+        Number of optimizer updates per start.
+    steps : int, optional
+        Number of simulated frames per rollout. Uses ``env.horizon`` when
+        omitted.
+    lr : float, optional
+        Adam learning rate shared by every branch.
+    betas : tuple[float, float], optional
+        Adam beta coefficients shared by every branch.
 
-    Returns:
-        The best branch's result fields, plus ``runs`` for every branch,
-        ``best_index``, ``starts``, ``per_start_solver_evals``, and the total
-        solver work across all branches under both ``total_solver_evals`` (the
-        unambiguous aggregate) and ``solver_evals`` (the same aggregate, kept for
-        backward compatibility; note that inside each ``runs`` entry
-        ``solver_evals`` is instead the per-run budget).
+    Returns
+    -------
+    MultiStartFieldOptimizationResult
+        Best branch result plus every branch, the selected branch index, start
+        count, per-start evaluation budget, and aggregate solver work.
     """
 
     if isinstance(initials, torch.Tensor):

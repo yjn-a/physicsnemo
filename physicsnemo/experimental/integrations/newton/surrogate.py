@@ -373,23 +373,38 @@ class BPTTSurrogate:
     """Trains a residual surrogate to match a Newton teacher's states and
     gradients, then optimizes parameters through the surrogate.
 
-    Args:
-        state_dim: Surrogate state dimension (the observation size).
-        param_dim: Dimension of the optimized parameters.
-        to_inputs: ``(params, batch) -> (initial_state[B, state_dim], inputs[B, t, input_dim])``.
-        task_loss: ``(predicted_states[B, T+1, state_dim], params, batch) ->
-            per-sample loss[B]``.
-        input_dim: Per-step input feature dimension (0 if none).
-        model: The per-step dynamics model ``f(state[B, state_dim], inputs[B, input_dim])
-            -> next_state[B, state_dim]``. Defaults to :meth:`ResidualDynamics.mlp`,
-            a residual step around a PhysicsNeMo ``FullyConnected``. Pass any other
-            PhysicsNeMo model wrapped in :class:`ResidualDynamics` to swap the
-            architecture; ``hidden_dim`` and ``depth`` configure the default only.
-        grad_weight: Weight on the adjoint/gradient-alignment term of the training
-            loss (see :meth:`fit`). Higher values trade trajectory fidelity for
-            fidelity of the surrogate's gradient to the Newton teacher's adjoint,
-            which is what the downstream optimization actually consumes.
+    Parameters
+    ----------
+    state_dim : int
+        Surrogate state dimension.
+    param_dim : int
+        Dimension of the optimized parameters.
+    to_inputs : ToInputs
+        Function mapping ``(params, batch)`` to
+        ``(initial_state[B, state_dim], inputs[B, t, input_dim])``.
+    task_loss : TaskLoss
+        Function mapping ``(predicted_states[B, T+1, state_dim], params, batch)``
+        to a per-sample loss shaped ``[B]``.
+    input_dim : int, optional
+        Per-step input feature dimension, or zero when there are no inputs.
+    model : torch.nn.Module, optional
+        Per-step dynamics model mapping state and inputs to the next state.
+        Defaults to :meth:`ResidualDynamics.mlp`, a residual step around a
+        PhysicsNeMo ``FullyConnected``. Wrap another PhysicsNeMo model in
+        :class:`ResidualDynamics` to replace the architecture.
+    hidden_dim : int, optional
+        Hidden width of the default MLP. Ignored when ``model`` is supplied.
+    depth : int, optional
+        Depth of the default MLP. Ignored when ``model`` is supplied.
+    grad_weight : float, optional
+        Weight on the adjoint-alignment term in :meth:`fit`. Larger values
+        prioritize matching the Newton teacher's gradients over trajectory
+        fidelity.
+    device : torch.device or str, optional
+        Device used for training and optimization.
 
+    Notes
+    -----
     Training loss (see :meth:`fit`) is a weighted sum of three terms:
     ``state_loss + task_weight * task_loss + grad_weight * grad_loss``. The
     trajectory-reconstruction ``state_loss`` (normalized-space Smooth-L1) carries
@@ -622,20 +637,30 @@ class BPTTSurrogate:
     ) -> dict[str, Any]:
         """Optimize parameters through the frozen surrogate (no simulator in the loop).
 
-        Args:
-            batch: Tasks and inputs used by ``to_inputs`` and ``task_loss``.
-            samples: Number of leading tasks from ``batch`` to optimize. Ignored
-                when ``initial_params`` is provided.
-            initial_params: Optional initial parameters with shape
-                ``(sample, param_dim)``. The row count must match ``batch``.
-            steps: Number of surrogate-gradient optimizer steps.
-            lr: Adam learning rate.
-            reg: Weight of the normalized-parameter L2 regularizer.
-            z_clip: Maximum absolute normalized parameter value.
+        Parameters
+        ----------
+        batch : TeacherBatch
+            Tasks and inputs used by ``to_inputs`` and ``task_loss``.
+        samples : int, optional
+            Number of leading tasks from ``batch`` to optimize. Ignored when
+            ``initial_params`` is provided.
+        initial_params : Any, optional
+            Initial parameters shaped ``(sample, param_dim)``. The row count
+            must match ``batch``.
+        steps : int, optional
+            Number of surrogate-gradient optimizer steps.
+        lr : float, optional
+            Adam learning rate.
+        reg : float, optional
+            Weight of the normalized-parameter L2 regularizer.
+        z_clip : float, optional
+            Maximum absolute normalized parameter value.
 
-        Returns:
-            The best parameters and task losses found independently for every
-            optimized task, plus their mean losses and optimization history.
+        Returns
+        -------
+        dict[str, Any]
+            Best parameters and task losses for every optimized task, their mean
+            losses, timing, and optimization history.
         """
 
         stats, mean, std = self._require_fitted()
@@ -751,23 +776,31 @@ class BPTTSurrogate:
         batched surrogate call, and the lowest surrogate-predicted task loss is
         returned as ``best_params``. No Newton solver rollout is used.
 
-        Args:
-            batch: A single task and its inputs.
-            starts: Number of candidate starts. The task's supplied parameters
-                are retained as the first start when ``initial_params`` is not
-                supplied. Must match the leading dimension of
-                ``initial_params`` when it is supplied.
-            initial_params: Optional problem-specific candidate starts with shape
-                ``(starts, param_dim)``. Supplying these bypasses the default
-                Sobol sampling from the learned design distribution.
-            steps: Number of surrogate-gradient optimizer steps per candidate.
-            lr: Adam learning rate.
-            reg: Weight of the normalized-parameter L2 regularizer.
-            z_clip: Maximum absolute normalized parameter value.
-            seed: Seed used to scramble the Sobol sequence.
+        Parameters
+        ----------
+        batch : TeacherBatch
+            Single task and its inputs.
+        starts : int, optional
+            Number of candidate starts. The task's supplied parameters are
+            retained as the first start when ``initial_params`` is omitted.
+        initial_params : Any, optional
+            Problem-specific candidate starts shaped ``(starts, param_dim)``.
+            Supplying these bypasses Sobol sampling.
+        steps : int, optional
+            Number of surrogate-gradient optimizer steps per candidate.
+        lr : float, optional
+            Adam learning rate.
+        reg : float, optional
+            Weight of the normalized-parameter L2 regularizer.
+        z_clip : float, optional
+            Maximum absolute normalized parameter value.
+        seed : int, optional
+            Seed used to scramble the Sobol sequence.
 
-        Returns:
-            An optimization plan compatible with :meth:`validate_in_newton`.
+        Returns
+        -------
+        dict[str, Any]
+            Optimization plan compatible with :meth:`validate_in_newton`.
             ``candidate_best_params`` and ``candidate_best_task_losses`` retain
             every candidate for optional downstream refinement.
         """

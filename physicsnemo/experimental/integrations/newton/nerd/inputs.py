@@ -146,11 +146,16 @@ def concatenate_nerd_inputs(
     entity dimensions before concatenation. This keeps application code simple
     when a model consumes both commands and per-body/per-particle observations.
 
-    Args:
-        *features: Tensor-like global or entity-aligned feature arrays.
-        entity_shape: Entity dimensions shared by the encoded NeRD state.
+    Parameters
+    ----------
+    *features : Any
+        Tensor-like global or entity-aligned feature arrays.
+    entity_shape : tuple[int, ...]
+        Entity dimensions shared by the encoded NeRD state.
 
-    Returns:
+    Returns
+    -------
+    torch.Tensor
         Entity-aligned features with the final feature dimensions concatenated.
     """
     if not features:
@@ -202,10 +207,12 @@ class NeRDRigidContactInput:
     When training uses contacts observed only from teacher states, rollout or
     on-policy data may be needed to control the resulting distribution shift.
 
-    Args:
-        model: Finalized Newton model that owns ``shape_body``.
-        codec: Body codec defining the per-world body ordering and reference
-            frame.
+    Parameters
+    ----------
+    model : Any
+        Finalized Newton model that owns ``shape_body``.
+    codec : NeRDBodyStateCodec
+        Body codec defining the per-world body ordering and reference frame.
     """
 
     feature_names = (
@@ -254,17 +261,23 @@ class NeRDRigidContactInput:
     def read(self, state: Any, contacts: Any) -> torch.Tensor:
         """Read fixed per-body contact features from live Newton buffers.
 
-        Args:
-            state: Newton state corresponding to ``contacts``. It is used to
-                rotate normals into the body codec's reference frame.
-            contacts: Newton contacts populated for ``state``.
+        Parameters
+        ----------
+        state : Any
+            Newton state corresponding to ``contacts``. It is used to rotate
+            normals into the body codec's reference frame.
+        contacts : Any
+            Newton contacts populated for ``state``.
 
-        Returns:
+        Returns
+        -------
+        torch.Tensor
             Contact features shaped ``[worlds, bodies, 7]`` in codec body order.
 
-        Notes:
-            This method does not run collision detection. Use :meth:`read_env`
-            when the contacts have not already been refreshed for ``state``.
+        Notes
+        -----
+        This method does not run collision detection. Use :meth:`read_env` when
+        contacts have not already been refreshed for ``state``.
         """
         if contacts is None:
             raise ValueError("contacts are required for NeRDRigidContactInput")
@@ -342,14 +355,18 @@ class NeRDRigidContactInput:
     def read_env(self, env: Any, *, refresh: bool = True) -> torch.Tensor:
         """Read contacts from a live ``NewtonEnv``.
 
-        Args:
-            env: Environment exposing ``state``, ``contacts``, and ``collide``.
-            refresh: Recompute contacts from the current state before encoding.
-                Keep this enabled for collection and learned rollouts; disabling
-                it is appropriate only when the caller has already collided the
-                same state.
+        Parameters
+        ----------
+        env : Any
+            Environment exposing ``state``, ``contacts``, and ``collide``.
+        refresh : bool, optional
+            Whether to recompute contacts from the current state before
+            encoding. Disable only when the caller has already collided the same
+            state.
 
-        Returns:
+        Returns
+        -------
+        torch.Tensor
             Fixed per-body contact features aligned with :attr:`codec`.
         """
         if refresh:
@@ -365,13 +382,20 @@ class NeRDRigidContactInput:
     ) -> torch.Tensor:
         """Read contacts through the Newton step-model callback signature.
 
-        Args:
-            state: Current Newton state.
-            control: Current Newton control. It is unused.
-            contacts: Contacts already populated for ``state``.
-            dt: Current step duration. It is unused.
+        Parameters
+        ----------
+        state : Any
+            Current Newton state.
+        control : Any
+            Current Newton control. It is unused.
+        contacts : Any
+            Contacts already populated for ``state``.
+        dt : float
+            Current step duration. It is unused.
 
-        Returns:
+        Returns
+        -------
+        torch.Tensor
             Contact features shaped ``[worlds, bodies, 7]``.
         """
         del control, dt

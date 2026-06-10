@@ -128,21 +128,32 @@ class NewtonEnv:
         for scenes whose authored contacts are intentionally valid for the whole
         rollout, such as collisions against a fixed plane.
 
-        Args:
-            scene: Newton example or scene exposing ``model`` and ``solver``.
-            observe: Function mapping a Newton state to a Torch observation.
-            dt: Optional duration of one solver substep, in seconds.
-            substeps: Optional solver substeps per environment step.
-            horizon: Optional default number of environment steps for
-                :meth:`rollout`.
-            requires_grad: Allocate state buffers with Warp gradients.
-            clear_forces: Clear transient state forces before every substep.
-            collide_on_reset: Refresh contacts after every reset.
-            collide_each_substep: Refresh contacts before every solver substep.
-                Defaults to true when the scene exposes a collision pipeline.
-            step_model: Optional learned replacement or corrector for the solver.
-            step_mode: ``"replace"`` to skip the solver or ``"correct"`` to run
-                the learned model after it.
+        Parameters
+        ----------
+        scene : Any
+            Newton example or scene exposing ``model`` and ``solver``.
+        observe : Observation, optional
+            Function mapping a Newton state to a Torch observation.
+        dt : float, optional
+            Duration of one solver substep, in seconds.
+        substeps : int, optional
+            Number of solver substeps per environment step.
+        horizon : int, optional
+            Default number of environment steps for :meth:`rollout`.
+        requires_grad : bool, optional
+            Whether to allocate state buffers with Warp gradients.
+        clear_forces : bool, optional
+            Whether to clear transient state forces before every substep.
+        collide_on_reset : bool, optional
+            Whether to refresh contacts after every reset.
+        collide_each_substep : bool, optional
+            Whether to refresh contacts before every solver substep. Defaults
+            to true when the scene exposes a collision pipeline.
+        step_model : NewtonStepModel, optional
+            Learned replacement or corrector for the solver.
+        step_mode : {"replace", "correct"}, optional
+            Use ``"replace"`` to skip the solver or ``"correct"`` to run the
+            learned model after it.
         """
 
         timing = _scene_timing(scene)
@@ -204,27 +215,39 @@ class NewtonEnv:
         preserved. ``substeps`` overrides the example while keeping its frame
         duration unchanged.
 
-        Args:
-            example_cls: Newton ``Example`` class to construct.
-            observe: Function mapping a Newton state to a Torch observation.
-            device: Device on which Newton builds the example. An active
-                distributed run uses its rank-local device when omitted.
-            substeps: Optional solver substeps per environment step.
-            horizon: Optional default number of environment steps for
-                :meth:`rollout`.
-            verbose: Forwarded to the Newton example arguments.
-            args: Optional pre-built Newton example argument namespace.
-            arg_overrides: Argument values applied before construction.
-            requires_grad: Allocate environment states with Warp gradients.
-            clear_forces: Clear transient state forces before each substep.
-            collide_on_reset: Refresh contacts immediately after reset.
-            collide_each_substep: Whether to refresh contacts before every
-                solver substep. Defaults to true when the example exposes a
-                collision pipeline.
-            step_model: Optional learned step called instead of or after the
-                Newton solver.
-            step_mode: ``"replace"`` to skip the solver or ``"correct"`` to run
-                the learned step after it.
+        Parameters
+        ----------
+        example_cls : type
+            Newton ``Example`` class to construct.
+        observe : Observation, optional
+            Function mapping a Newton state to a Torch observation.
+        device : str or torch.device, optional
+            Device on which Newton builds the example. An active distributed
+            run uses its rank-local device when omitted.
+        substeps : int, optional
+            Number of solver substeps per environment step.
+        horizon : int, optional
+            Default number of environment steps for :meth:`rollout`.
+        verbose : bool, optional
+            Value forwarded to the Newton example arguments.
+        args : argparse.Namespace, optional
+            Pre-built Newton example argument namespace.
+        arg_overrides : Mapping[str, Any], optional
+            Argument values applied before construction.
+        requires_grad : bool, optional
+            Whether to allocate environment states with Warp gradients.
+        clear_forces : bool, optional
+            Whether to clear transient state forces before each substep.
+        collide_on_reset : bool, optional
+            Whether to refresh contacts immediately after reset.
+        collide_each_substep : bool, optional
+            Whether to refresh contacts before every solver substep. Defaults
+            to true when the example exposes a collision pipeline.
+        step_model : NewtonStepModel, optional
+            Learned step called instead of or after the Newton solver.
+        step_mode : {"replace", "correct"}, optional
+            Use ``"replace"`` to skip the solver or ``"correct"`` to run the
+            learned step after it.
         """
         from physicsnemo.experimental.integrations.newton.scene import (
             load_example_scene,
@@ -279,33 +302,48 @@ class NewtonEnv:
         model, a solver such as MuJoCo that owns collision detection, or a
         learned replacement that does not consume contacts.
 
-        Args:
-            model: A finalized Newton ``Model`` to simulate.
-            observe: Function mapping a Newton state to a Torch observation.
-            solver: Newton solver to step the model. Defaults to
-                ``SolverSemiImplicit`` when omitted.
-            pipeline: Explicit Newton collision pipeline. Mutually exclusive with
-                ``collision_options``; both are rejected when ``collisions=False``.
-            control: Optional control template copied into each episode's control.
-            contacts: Optional authored contact buffer used when no pipeline
-                refreshes contacts.
-            collisions: Build an automatic collision pipeline when the model has
-                shapes. Pass ``False`` for contact-free or solver-owned collision.
-            collision_options: Keyword arguments forwarded to the automatic
-                ``CollisionPipeline``. Must not include ``requires_grad`` (set it
-                at the env level instead).
-            dt: Duration of one solver substep, in seconds.
-            substeps: Solver substeps per environment step.
-            horizon: Optional default number of environment steps for
-                :meth:`rollout`.
-            requires_grad: Allocate state buffers with Warp gradients.
-            clear_forces: Clear transient state forces before every substep.
-            collide_on_reset: Refresh contacts after every reset.
-            collide_each_substep: Refresh contacts before every solver substep.
-                Defaults to true when a collision pipeline is present.
-            step_model: Optional learned replacement or corrector for the solver.
-            step_mode: ``"replace"`` to skip the solver or ``"correct"`` to run
-                the learned model after it.
+        Parameters
+        ----------
+        model : Any
+            Finalized Newton ``Model`` to simulate.
+        observe : Observation, optional
+            Function mapping a Newton state to a Torch observation.
+        solver : Any, optional
+            Newton solver used to step the model. Defaults to
+            ``SolverSemiImplicit``.
+        pipeline : Any, optional
+            Explicit Newton collision pipeline. Mutually exclusive with
+            ``collision_options`` and invalid when ``collisions=False``.
+        control : Any, optional
+            Control template copied into each episode's control.
+        contacts : Any, optional
+            Authored contact buffer used when no pipeline refreshes contacts.
+        collisions : bool, optional
+            Whether to build an automatic collision pipeline when the model has
+            shapes. Set to ``False`` for contact-free or solver-owned collision.
+        collision_options : dict[str, Any], optional
+            Keyword arguments for the automatic ``CollisionPipeline``. Must not
+            include ``requires_grad``; configure that on the environment.
+        dt : float, optional
+            Duration of one solver substep, in seconds.
+        substeps : int, optional
+            Number of solver substeps per environment step.
+        horizon : int, optional
+            Default number of environment steps for :meth:`rollout`.
+        requires_grad : bool, optional
+            Whether to allocate state buffers with Warp gradients.
+        clear_forces : bool, optional
+            Whether to clear transient state forces before every substep.
+        collide_on_reset : bool, optional
+            Whether to refresh contacts after every reset.
+        collide_each_substep : bool, optional
+            Whether to refresh contacts before every solver substep. Defaults
+            to true when a collision pipeline is present.
+        step_model : NewtonStepModel, optional
+            Learned replacement or corrector for the solver.
+        step_mode : {"replace", "correct"}, optional
+            Use ``"replace"`` to skip the solver or ``"correct"`` to run the
+            learned model after it.
         """
 
         if not isinstance(collisions, bool):

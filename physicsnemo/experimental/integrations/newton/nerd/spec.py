@@ -48,25 +48,32 @@ class NeRDModelSpec:
 class NeRDTrainingConfig:
     """Architecture-neutral NeRD optimization settings.
 
-    Attributes:
-        context_frames: Number of past frames fed to the model (causal history
-            length).
-        epochs: Number of training epochs.
-        steps_per_epoch: Optimizer updates per epoch.
-        batch_size: Global batch size (windows per step), split across
-            distributed ranks.
-        lr_start: Learning rate at the first epoch; ``lr_start``/``lr_end`` are
-            the endpoints of a per-epoch linear learning-rate decay.
-        lr_end: Learning rate at the final epoch.
-        weight_decay: AdamW weight decay.
-        grad_clip: Maximum global gradient norm passed to ``clip_grad_norm_``.
-        normalization_floor: Minimum per-channel standard deviation used to clamp
-            the normalization std, preventing divide-by-zero on (near-)constant
-            channels.
-        active_delta_threshold: Target channels whose global abs-max delta is at
-            or below this value are treated as inactive: they are excluded from
-            the loss and zeroed in the predicted delta output. Setting it too
-            large silently drops channels from both training and output.
+    Attributes
+    ----------
+    context_frames : int
+        Number of past frames fed to the model.
+    epochs : int
+        Number of training epochs.
+    steps_per_epoch : int
+        Number of optimizer updates per epoch.
+    batch_size : int
+        Global batch size, split across distributed ranks.
+    lr_start : float
+        Learning rate at the first epoch. Together with ``lr_end``, this defines
+        a per-epoch linear learning-rate decay.
+    lr_end : float
+        Learning rate at the final epoch.
+    weight_decay : float
+        AdamW weight decay.
+    grad_clip : float
+        Maximum global gradient norm passed to ``clip_grad_norm_``.
+    normalization_floor : float
+        Minimum per-channel standard deviation used to prevent division by zero
+        for constant or nearly constant channels.
+    active_delta_threshold : float
+        Channels whose global absolute maximum delta does not exceed this value
+        are excluded from the loss and zeroed in model output. A value that is
+        too large can silently discard meaningful channels.
     """
 
     context_frames: int = 10

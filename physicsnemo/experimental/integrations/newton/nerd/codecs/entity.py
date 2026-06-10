@@ -80,9 +80,12 @@ class NeRDFixedFrame:
     fixture, terrain, or room: it removes arbitrary placement of the complete
     environment without discarding body position relative to that geometry.
 
-    Args:
-        position: Frame origin in Newton world coordinates.
-        quaternion: Frame orientation in Newton ``(x, y, z, w)`` order.
+    Parameters
+    ----------
+    position : tuple[float, float, float], optional
+        Frame origin in Newton world coordinates.
+    quaternion : tuple[float, float, float, float], optional
+        Frame orientation in Newton ``(x, y, z, w)`` order.
     """
 
     position: tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -117,9 +120,12 @@ class NeRDBodyHeadingFrame:
     geometry breaks that symmetry and instead requires :class:`NeRDFixedFrame`
     or the ordinary world frame.
 
-    Args:
-        body: Local body index or normalized Newton body label.
-        up_axis: Gravity-axis index. ``None`` uses ``model.up_axis``.
+    Parameters
+    ----------
+    body : int or str, optional
+        Local body index or normalized Newton body label.
+    up_axis : int, optional
+        Gravity-axis index. ``None`` uses ``model.up_axis``.
     """
 
     body: int | str = 0
@@ -255,14 +261,19 @@ class NeRDBodyStateCodec(_NeRDEntityStateCodec):
     Raw dataset and Newton state remain in world coordinates, so rollouts and
     live deployment preserve the ordinary codec contract.
 
-    Args:
-        model: Finalized Newton model used to infer per-world body indices.
-        indices: Optional explicit ``[worlds, bodies]`` body index table.
-        semantic_ids: Optional batch-independent body-order signature.
-        reference_frame: ``None`` for Newton world coordinates,
-            :class:`NeRDFixedFrame` for coordinates relative to static
-            environment geometry, or :class:`NeRDBodyHeadingFrame` when the
-            complete problem is translation- and heading-equivariant.
+    Parameters
+    ----------
+    model : Any
+        Finalized Newton model used to infer per-world body indices.
+    indices : torch.Tensor or numpy.ndarray, optional
+        Explicit ``[worlds, bodies]`` body index table.
+    semantic_ids : tuple[Any, ...], optional
+        Batch-independent body-order signature.
+    reference_frame : NeRDFixedFrame or NeRDBodyHeadingFrame, optional
+        Use ``None`` for Newton world coordinates, :class:`NeRDFixedFrame` for
+        coordinates relative to static environment geometry, or
+        :class:`NeRDBodyHeadingFrame` when the complete problem is translation-
+        and heading-equivariant.
     """
 
     def __init__(
@@ -358,12 +369,17 @@ class NeRDBodyStateCodec(_NeRDEntityStateCodec):
     ) -> torch.Tensor:
         """Rotate world-frame vectors into the codec's model-input frame.
 
-        Args:
-            state: Raw body state shaped ``[..., bodies, 13]``.
-            vectors: World-frame vectors shaped either ``[..., 3]`` per world
-                or ``[..., bodies, 3]`` aligned with ``state``.
+        Parameters
+        ----------
+        state : torch.Tensor
+            Raw body state shaped ``[..., bodies, 13]``.
+        vectors : torch.Tensor
+            World-frame vectors shaped either ``[..., 3]`` per world or
+            ``[..., bodies, 3]`` aligned with ``state``.
 
-        Returns:
+        Returns
+        -------
+        torch.Tensor
             Vectors in the configured model frame, or ``vectors`` unchanged
             when world coordinates are used.
         """

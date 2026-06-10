@@ -47,26 +47,37 @@ if TYPE_CHECKING:
 class NeRDProblem:
     """One Newton teacher run adapted to NeRD collection.
 
-    Args:
-        codec: State representation learned by the model.
-        get_state: Callable returning the current Newton state.
-        reset: Callable resetting/randomizing one batch of worlds.
-        advance: Callable ``advance(inputs, frame)`` advancing exactly one teacher
-            frame using ``inputs`` (the features that drive the transition from
-            ``state[frame]`` to ``state[frame + 1]``). ``frame`` ranges over
-            ``[0, steps)``.
-        sample_inputs: Optional callable ``sample_inputs(rng, batch_size, frame)``
-            returning the transition-driving inputs for ``frame`` as global per-world
-            features ``[batch_size, features]`` or entity-aligned features
-            ``[batch_size, entities, features]``. Omit it for autonomous
-            dynamics.
-        observe_inputs: Optional callable ``observe_inputs(sampled_inputs, frame)``
-            invoked at the current state before :attr:`advance`. It may read live
-            state, controls, or contacts through a closure and must return the
-            exact model features to store. This separates controls that drive the
-            teacher from observations consumed by NeRD. When omitted, the sampled
-            inputs are stored directly.
+    Parameters
+    ----------
+    codec : NeRDStateCodec
+        State representation learned by the model.
+    get_state : Callable[[], Any]
+        Callable returning the current Newton state.
+    reset : Callable[[numpy.random.Generator], None]
+        Callable that resets or randomizes one batch of worlds.
+    advance : Callable[[torch.Tensor, int], None]
+        Callable ``advance(inputs, frame)`` that advances exactly one teacher
+        frame. ``inputs`` drive the transition from ``state[frame]`` to
+        ``state[frame + 1]``, and ``frame`` ranges over ``[0, steps)``.
+    sample_inputs : Callable, optional
+        Callable ``sample_inputs(rng, batch_size, frame)`` returning global
+        per-world features shaped ``[batch_size, features]`` or entity-aligned
+        features shaped ``[batch_size, entities, features]``. Omit for
+        autonomous dynamics.
+    name : str, optional
+        Human-readable problem name used in diagnostics.
+    environment : Any, optional
+        Underlying environment retained for application-specific access.
+    frame_dt : float, optional
+        Duration of one teacher frame in seconds.
+    observe_inputs : Callable, optional
+        Callable ``observe_inputs(sampled_inputs, frame)`` invoked at the current
+        state before :attr:`advance`. It may read live state, controls, or
+        contacts through a closure and must return the exact model features to
+        store. When omitted, sampled inputs are stored directly.
 
+    Notes
+    -----
     The sampled inputs for frame ``i`` drive the transition to snapshot ``i + 1``.
     Therefore, the collected ``inputs`` tensor always has one fewer frame than
     ``states``.

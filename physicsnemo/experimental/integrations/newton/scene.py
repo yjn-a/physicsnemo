@@ -43,15 +43,27 @@ def load_example_scene(
     ``newton.viewer.ViewerNull`` and skip that capture (we drive our own
     rollouts), so the scene becomes a reusable source of ``model``/``solver``.
 
-    Args:
-        example_cls: A Newton ``Example`` class (e.g. from
-            ``newton.examples.diffsim.example_diffsim_ball``).
-        device: Device on which to build the model. An active distributed run
-            uses its rank-local device when omitted.
-        substeps: Optional override of the scene's ``sim_substeps`` (and ``sim_dt``).
-        verbose: Forwarded to the example as ``args.verbose``.
-        args: Optional pre-built example argument namespace.
-        arg_overrides: Values to set on the argument namespace before construction.
+    Parameters
+    ----------
+    example_cls : type
+        Newton ``Example`` class, such as one from
+        ``newton.examples.diffsim.example_diffsim_ball``.
+    device : str or torch.device, optional
+        Device on which to build the model. An active distributed run uses its
+        rank-local device when omitted.
+    substeps : int, optional
+        Override for the scene's ``sim_substeps`` and corresponding ``sim_dt``.
+    verbose : bool, optional
+        Value forwarded to the example as ``args.verbose``.
+    args : argparse.Namespace, optional
+        Pre-built example argument namespace.
+    arg_overrides : Mapping[str, Any], optional
+        Values to set on the argument namespace before construction.
+
+    Returns
+    -------
+    Any
+        Constructed headless Newton example scene.
     """
 
     from physicsnemo.experimental.integrations.newton.dependencies import require_newton

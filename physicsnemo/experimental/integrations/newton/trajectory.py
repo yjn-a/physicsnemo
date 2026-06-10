@@ -56,12 +56,17 @@ class TrajectoryWindowReader(Reader):
     never straddle two trajectories, so a list of separate rollouts is windowed
     independently.
 
-    Args:
-        trajectories: One ``(time, *feature)`` tensor, or a sequence of them
-            (e.g. several rollouts, or one per parallel world).
-        window: Number of input frames per sample.
-        predict_steps: Number of target frames immediately following the window.
-        stride: Step between successive window starts.
+    Parameters
+    ----------
+    trajectories : torch.Tensor or Sequence[torch.Tensor]
+        One ``(time, *feature)`` tensor or a sequence of tensors, such as
+        several rollouts or one rollout per parallel world.
+    window : int
+        Number of input frames per sample.
+    predict_steps : int, optional
+        Number of target frames immediately following the window.
+    stride : int, optional
+        Step between successive window starts.
     """
 
     def __init__(
