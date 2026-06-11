@@ -17,6 +17,11 @@
 """Registry of FunctionSpec classes to benchmark with ASV."""
 
 from physicsnemo.core.function_spec import FunctionSpec
+from physicsnemo.nn.functional.attention.neighborhood_attention import (
+    NeighborhoodAttention1D,
+    NeighborhoodAttention2D,
+    NeighborhoodAttention3D,
+)
 from physicsnemo.nn.functional.derivatives import (
     MeshGreenGaussGradient,
     MeshlessFDDerivatives,
@@ -36,6 +41,8 @@ from physicsnemo.nn.functional.fourier_spectral import (
 )
 from physicsnemo.nn.functional.geometry import (
     FarthestPointSampling,
+    MeshPoissonDiskSample,
+    MeshToVoxelFraction,
     SignedDistanceField,
 )
 from physicsnemo.nn.functional.interpolation import (
@@ -66,6 +73,8 @@ FUNCTIONAL_SPECS: tuple[type[FunctionSpec], ...] = (
     MeshlessFDDerivatives,
     # Geometry.
     FarthestPointSampling,
+    MeshPoissonDiskSample,
+    MeshToVoxelFraction,
     SignedDistanceField,
     # Interpolation.
     GridToPointInterpolation,
@@ -78,6 +87,10 @@ FUNCTIONAL_SPECS: tuple[type[FunctionSpec], ...] = (
     ViewAsComplex,
     Real,
     Imag,
+    # Neighborhood attention.
+    NeighborhoodAttention1D,
+    NeighborhoodAttention2D,
+    NeighborhoodAttention3D,
 )
 
 __all__ = ["FUNCTIONAL_SPECS"]
